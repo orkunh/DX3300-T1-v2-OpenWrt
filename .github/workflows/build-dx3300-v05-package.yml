@@ -1,0 +1,108 @@
+name: DX3300 V0.5 - Matrix payload packaging validation
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-dx3300-v05-package.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact Matrix V17 reference
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Retrieve verified V0.4 build
+        uses: actions/download-artifact@v4
+        with:
+          name: DX3300-V04-LZMA-ROOTFS-NOT-FLASHABLE
+          run-id: 49919014900
+          github-token: ${{ github.token }}
+          path: output
+      - name: Validate V0.4 checksums
+        run: sha256sum -c output/sha256sums
+      - name: Assemble offline payload and verify layout
+        run: |
+          set -euxo pipefail
+          mkdir -p v05
+          python3 - <<'PY'
+          import pathlib, hashlib, struct, zlib, lzma, json
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          ref = pathlib.Path("matrix/openwrt-15.5-zyxel-matrix-v-17-squashfs-sysupgrade.bin").read_bytes()
+          assert sha(ref) == "3ba78d89253863cc59d6d2f0f16c8abde0f987bbe3038456a32737dcd82932bf"
+          hdr, total, crc = struct.unpack_from(">III", ref, 4)
+          klen, rlen, romlen = struct.unpack_from(">III", ref, 80)
+          offset = hdr + klen
+          assert ref[:4] == b"2RDH" and hdr == 372 and total == len(ref)
+          assert offset == 3927728 and romlen == 0
+          assert (zlib.crc32(ref[hdr:]) ^ 0xffffffff) == crc
+          kernel = pathlib.Path("output/reference-kernel.lzma").read_bytes()
+          assert len(kernel) == klen and kernel == ref[hdr:offset]
+          d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+          decoded = d.decompress(kernel, max_length=64*1024*1024)
+          assert d.eof and not d.unused_data and len(decoded) == 15570880
+          original = pathlib.Path("output/reference-rootfs.squashfs").read_bytes()
+          rebuilt = pathlib.Path("output/matrix-v04-rootfs.squashfs").read_bytes()
+          def sqinfo(b):
+              assert b[:4] == b"hsqs"
+              assert struct.unpack_from("<HH", b, 28) == (4, 0)
+              assert struct.unpack_from("<H", b, 20)[0] == 2
+              assert struct.unpack_from("<I", b, 12)[0] == 262144
+              used = struct.unpack_from("<Q", b, 40)[0]
+              assert 96 <= used <= len(b)
+              return used
+          original_used = sqinfo(original)
+          rebuilt_used = sqinfo(rebuilt)
+          assert original == ref[offset:offset+original_used]
+          assert len(rebuilt) <= rlen == 22806532
+          assert all(v == 0 for v in rebuilt[rebuilt_used:])
+          # Assemble a host-only payload. No boot header, no authentication
+          # fields, no vendor trailer and no flash commands.
+          payload = kernel + rebuilt
+          assert hdr + len(payload) <= 41943040
+          assert hdr + len(payload) <= total
+          p = pathlib.Path("v05/kernel-rootfs.NOT-FLASHABLE.payload")
+          p.write_bytes(payload)
+          reread = p.read_bytes()
+          assert reread[:klen] == kernel
+          assert reread[klen:] == rebuilt
+          info = dict(reference_sha256=sha(ref), reference_size=total,
+                      reference_crc_verified=True, reference_header_size=hdr,
+                      reference_kernel_load_address=hex(struct.unpack_from(">I",ref,124)[0]),
+                      kernel_bytes=klen, kernel_decoded_bytes=len(decoded),
+                      kernel_sha256=sha(kernel), kernel_preserved=True,
+                      rootfs_reference_absolute_offset=offset,
+                      rootfs_payload_offset=klen, rootfs_declared_capacity=rlen,
+                      rootfs_reference_used=original_used,
+                      rootfs_rebuilt_used=rebuilt_used, rootfs_rebuilt_bytes=len(rebuilt),
+                      rootfs_compression="lzma", rootfs_block_size=262144,
+                      rootfs_sha256=sha(rebuilt), payload_bytes=len(payload),
+                      payload_sha256=sha(payload),
+                      reference_trailing_bytes=total-offset-original_used,
+                      declared_vs_physical_rootfs_difference=rlen-(total-offset),
+                      observed_tclinux_capacity=41943040,
+                      flashable=False, boot_header_present=False,
+                      authentication_validated=False, trailer_semantics_validated=False)
+          pathlib.Path("v05/layout.json").write_text(json.dumps(info,indent=2)+"\n")
+          pathlib.Path("v05/README.txt").write_text(
+              "HOST-ONLY PACKAGING VALIDATION. NOT A FIRMWARE UPDATE.\n"
+              "The payload preserves the original compressed kernel and verified LZMA rootfs.\n"
+              "No device authentication or update container has been produced. Do not flash.\n")
+          print(json.dumps(info,indent=2))
+          print("PASS: original kernel preserved, LZMA rootfs fits, payload roundtrip verified")
+          PY
+          sha256sum v05/*.payload v05/layout.json > v05/sha256sums
+      - name: Upload validated offline payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-V05-PAYLOAD-NOT-FLASHABLE
+          path: v05/
+          if-no-files-found: error
+          retention-days: 14
