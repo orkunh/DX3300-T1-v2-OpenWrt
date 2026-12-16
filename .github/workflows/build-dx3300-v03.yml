@@ -1,0 +1,323 @@
+name: DX3300-T1 v2 - V0.3 NAND diagnostic compile
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout proven reference source
+        uses: actions/checkout@v4
+        with:
+          repository: ghahramani/openwrt
+          ref: 856da36236bbba90a14badfcb446c247e6f0764e
+          path: openwrt
+          persist-credentials: false
+      - name: Apply DX3300 target patch
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/dx3300.patch <<'DXPATCH'
+          --- /dev/null
+          +++ b/target/linux/econet/dts/en751627_zyxel_dx3300-t1-v2.dts
+          @@ -0,0 +1,69 @@
+          +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+          +/dts-v1/;
+          +
+          +#include "en751627.dtsi"
+          +
+          +/* DX3300-T1 v2 compile-only board: NAND, PCIe and GPIOs are not
+          + * validated for this board. Never install images from this target.
+          + */
+          +/ {
+          +	model = "Zyxel DX3300-T1 v2 (compile-only)";
+          +	compatible = "zyxel,dx3300-t1-v2", "econet,en751627";
+          +
+          +	memory@0 {
+          +		device_type = "memory";
+          +		reg = <0x00000000 0x10000000>;
+          +	};
+          +
+          +	chosen {
+          +		stdout-path = "/serial@1fbf0000:115200";
+          +	};
+          +};
+          +
+          +&nand {
+          +	status = "disabled";
+          +};
+          +
+          +&pcie0 {
+          +	status = "disabled";
+          +};
+          +
+          +&pcie1 {
+          +	status = "disabled";
+          +};
+          +
+          +&ethernet {
+          +	status = "okay";
+          +};
+          +
+          +&gmac0 {
+          +	status = "okay";
+          +};
+          +
+          +&switch {
+          +	status = "okay";
+          +};
+          +
+          +&gsw_port0 {
+          +	status = "okay";
+          +	label = "lan1";
+          +};
+          +
+          +&gsw_port1 {
+          +	status = "okay";
+          +	label = "lan2";
+          +};
+          +
+          +&gsw_port2 {
+          +	status = "okay";
+          +	label = "lan3";
+          +};
+          +
+          +&gsw_port3 {
+          +	status = "okay";
+          +	label = "lan4";
+          +};
+          +
+          +&gsw_port4 {
+          +	status = "disabled";
+          +};
+          --- a/target/linux/econet/image/en751627.mk
+          +++ b/target/linux/econet/image/en751627.mk
+          @@ -11,3 +11,16 @@
+             DEVICE_PACKAGES := kmod-usb3 kmod-econet-eth kmod-mt7915e kmod-mt7915-firmware
+           endef
+           TARGET_DEVICES += zyxel_ex3301-t0
+          +
+          +# Compile-only target. Output images are NOT compatible installation files.
+          +define Device/zyxel_dx3300-t1-v2
+          +  DEVICE_VENDOR := Zyxel
+          +  DEVICE_MODEL := DX3300-T1 v2 (compile-only)
+          +  DEVICE_DTS := en751627_zyxel_dx3300-t1-v2
+          +  SUPPORTED_DEVICES := zyxel,dx3300-t1-v2
+          +  IMAGES := tclinux.trx sysupgrade.bin
+          +  IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
+          +  IMAGE/sysupgrade.bin := append-kernel | lzma | tclinux-trx | append-metadata
+          +  DEVICE_PACKAGES := kmod-usb3 kmod-econet-eth kmod-mt7915e kmod-mt7915-firmware
+          +endef
+          +TARGET_DEVICES += zyxel_dx3300-t1-v2
+          --- a/target/linux/econet/base-files/etc/board.d/02_network
+          +++ b/target/linux/econet/base-files/etc/board.d/02_network
+          @@ -7,6 +7,7 @@
+           	local board="$1"
+           
+           	case "$board" in
+          +	zyxel,dx3300-t1-v2|\
+           	dasan,h660gm-a-airtel|\
+           	dasan,h660gm-a-generic|\
+           	econet,en7528-generic|\
+          DXPATCH
+          git apply --check /tmp/dx3300.patch
+          git apply /tmp/dx3300.patch
+          printf '%s  %s\n' bf9009796d78b56ab08cd99ec705805713bca6d757991389ed56dcef00eb2d9f target/linux/econet/files/drivers/mtd/nand/en75_bmt.c | sha256sum -c -
+          sh -n target/linux/econet/base-files/etc/board.d/02_network
+      - name: Apply V0.3 NAND validation guards and run host tests
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/dx3300-nand-v03.py <<'PYV03'
+          from pathlib import Path
+          import hashlib
+          base=Path('target/linux')
+          paths={
+           'en75':base/'econet/files/drivers/mtd/nand/en75_bmt.c',
+           'mtk':base/'generic/files/drivers/mtd/nand/mtk_bmt.c',
+           'spi':base/'econet/patches-6.18/902-snand-mtk-bmt-support.patch',
+           'dts':base/'econet/dts/en751627_zyxel_dx3300-t1-v2.dts',
+          }
+          expected={'en75':'bf9009796d78b56ab08cd99ec705805713bca6d757991389ed56dcef00eb2d9f','mtk':'3675ad06a89da573bc917046be31a9378ad3d38a76b72885a466e8c8325079e2','spi':'3a6d7aa51cc1464790132af32026260f401ef2bf053dd183154e8b73e22e72cd'}
+          for k,h in expected.items():
+           assert hashlib.sha256(paths[k].read_bytes()).hexdigest()==h, f'Unexpected upstream source: {k}'
+          def edit(s,a,b):
+           assert s.count(a)==1, f'Unexpected replacement count: {a[:80]!r}'
+           return s.replace(a,b)
+          s=paths['en75'].read_text()
+          s=edit(s,'\ts8 can_write_factory_bbt;','\ts8 can_write_factory_bbt;\n\tbool validate_only;')
+          s=edit(s,'\tctx->bbt_table_size = bbt_table_size;', '''\tctx->bbt_table_size = bbt_table_size;
+          \tctx->validate_only = of_property_read_bool(np, "econet,validate-only");
+          \tif (ctx->validate_only &&
+          \t    (of_property_read_bool(np, name_can_write_factory_bbt) ||
+          \t     of_property_read_bool(np, name_enable_remap)))
+          \t\treturn -EINVAL;''')
+          s=edit(s,'\tif (ctx->bbt.header.version) {\n\t\tif (!ctx->bmt.header.version) {','''\tif (ctx->validate_only &&
+          \t    (!ctx->bbt.header.version || !ctx->bmt.header.version ||
+          \t     ctx->can_remap_range_count || factory_badblocks_count >= 0)) {
+          \t\tpr_err("%s: validation requires existing BBT and BMT, no remap or factory override\\n", log_pfx);
+          \t\treturn -EINVAL;
+          \t}
+          \tif (ctx->bbt.header.version) {
+          \t\tif (!ctx->bmt.header.version) {''')
+          s=edit(s,'\tif (!ret)\n\t\tw_sync_tables(&en75_bmt_m);','\tif (!ret && !en75_bmt_m.validate_only)\n\t\tw_sync_tables(&en75_bmt_m);')
+          s=edit(s,'\tfor (int i = 0; i < en75_bmt_m.can_remap_range_count; i++) {','\tif (en75_bmt_m.validate_only)\n\t\treturn false;\n\n\tfor (int i = 0; i < en75_bmt_m.can_remap_range_count; i++) {')
+          s=edit(s,'static void pub_unmap_block(u16 user_block)\n{\n\tint block;','static void pub_unmap_block(u16 user_block)\n{\n\tint block;\n\n\tif (en75_bmt_m.validate_only)\n\t\treturn;')
+          # Reject malformed tables before sorting or indexing.
+          s=edit(s,'\tif (len < bbt_size)\n\t\treturn -EINVAL;','\tif (!table_size || table_size > MAX_BBT_SIZE || len < bbt_size)\n\t\treturn -EINVAL;')
+          s=edit(s,'\tif (workspace.header.checksum != bbt_checksum(&workspace, table_size))','\tif (workspace.header.version != 1 || workspace.header.size > table_size)\n\t\treturn -EINVAL;\n\n\tif (workspace.header.checksum != bbt_checksum(&workspace, table_size))')
+          s=edit(s,'\tif (workspace.header.checksum !=\n\t\tbmt_checksum(&workspace, workspace.header.size))','\tif (workspace.header.version != 1)\n\t\treturn -EINVAL;\n\n\tif (workspace.header.checksum !=\n\t\tbmt_checksum(&workspace, workspace.header.size))')
+          paths['en75'].write_text(s)
+          s=paths['mtk'].read_text()
+          # Diagnostic mode blocks generic MTD write/erase/markbad callbacks and debugfs.
+          s=edit(s,'\tloff_t cur_to;\n\tint ret;\n','\tloff_t cur_to;\n\tint ret;\n\n\tif (of_property_read_bool(mtd_get_of_node(mtd), "econet,validate-only"))\n\t\treturn -EROFS;\n')
+          s=edit(s,'\tint block;\n\n\tstart_addr = instr->addr','\tint block;\n\n\tif (of_property_read_bool(mtd_get_of_node(mtd), "econet,validate-only"))\n\t\treturn -EROFS;\n\n\tstart_addr = instr->addr')
+          s=edit(s,'\tint block;\n\n\tblock = bmtd.ops->get_mapping_block(orig_block);','\tint block;\n\n\tif (of_property_read_bool(mtd_get_of_node(mtd), "econet,validate-only"))\n\t\treturn -EROFS;\n\n\tblock = bmtd.ops->get_mapping_block(orig_block);')
+          s=edit(s,'\tmtk_bmt_add_debugfs();\n\treturn 0;','\tif (of_property_read_bool(np, "econet,validate-only"))\n\t\tmtd->flags &= ~MTD_WRITEABLE;\n\telse\n\t\tmtk_bmt_add_debugfs();\n\treturn 0;')
+          paths['mtk'].write_text(s)
+          s=paths['spi'].read_text()
+          # Adjust unified-patch hunk offsets/counts when adding error handling.
+          s=edit(s,'@@ -1719,6 +1720,7','@@ -1719,6 +1720,9')
+          s=edit(s,'+\tmtk_bmt_attach(mtd);','+\tret = mtk_bmt_attach(mtd);\n+\tif (ret)\n+\t\tgoto err_spinand_cleanup;')
+          s=edit(s,'@@ -1726,6 +1728,7','@@ -1726,6 +1730,7')
+          s=edit(s,'@@ -1744,6 +1747,7','@@ -1744,6 +1749,7')
+          paths['spi'].write_text(s)
+          s=paths['dts'].read_text()
+          s=edit(s,'&nand {\n\tstatus = "disabled";\n};','''&nand {
+          \tstatus = "okay";
+          \teconet,bmt;
+          \teconet,validate-only;
+          \teconet,bbt-table-size = <250>;
+          \t/* Provisional reserve assertion, not measured on the physical NAND. */
+          \teconet,assert-reserve-size = <163>;
+          };''')
+          s=edit(s,'DX3300-T1 v2 (compile-only)','DX3300-T1 v2 (NAND diagnostic compile-only)')
+          paths['dts'].write_text(s)
+          print('PASS: pinned source hashes and exact edits; NAND diagnostic, no installation image')
+          PYV03
+          python3 /tmp/dx3300-nand-v03.py
+          cat > /tmp/dx3300-nand-test.py <<'PYTEST'
+          from pathlib import Path
+          import re, subprocess
+          s=Path('target/linux/econet/files/drivers/mtd/nand/en75_bmt.c').read_text()
+          def function(n):
+           m=re.search(r'^static [^\n]+\b'+re.escape(n)+r'\([^\n]*\)\n\{',s,re.M)
+           assert m,n
+           start=m.start(); pos=m.end(); depth=1
+           while depth:
+            if s[pos]=='{': depth+=1
+            if s[pos]=='}': depth-=1
+            pos+=1
+           return s[start:pos]+'\n'
+          structs=s[s.index('struct bmt_table_header {'):s.index('/*\n * In memory\n */')]
+          markers=s[s.index('enum block_is_bad {'):s.index('static void r_reconstruct_bmt')]
+          code='''#include <stdint.h>
+          #include <stdbool.h>
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <errno.h>
+          #include <assert.h>
+          #include <stddef.h>
+          typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
+          #define MAX_BMT_SIZE 256
+          #define MAX_BBT_SIZE 1000
+          #define BLOCK_WORN_MARK 0x55
+          #define static_assert _Static_assert
+          #define min(a,b) ((a)<(b)?(a):(b))
+          #define WARN_ON_ONCE(a) ((void)(a))
+          static void sort(void *p, size_t n, size_t size, int (*cmp)(const void *, const void *), void *unused) { (void)unused; qsort(p,n,size,cmp); }
+          '''+structs+''.join(function(n) for n in ('bbt_checksum','bmt_checksum','compare_bbt','sort_bbt','try_parse_bbt','try_parse_bmt'))+markers+'''
+          struct device_node { int unused; };
+          struct en75_bmt_m { bool validate_only; };
+          static struct en75_bmt_m en75_bmt_m;
+          static int init_result, sync_calls;
+          static int w_init(struct en75_bmt_m *ctx, struct device_node *np) { (void)ctx; (void)np; return init_result; }
+          static int w_sync_tables(struct en75_bmt_m *ctx) { (void)ctx; sync_calls++; return 0; }
+          '''+function('pub_init')+'''
+          int main(void) {
+           struct bbt_table b={0}, out={0};
+           memcpy(b.header.signature,"RAWB",4); b.header.version=1; b.header.size=2; b.table[0]=7; b.table[1]=3;
+           b.header.checksum=bbt_checksum(&b,250);
+           assert(try_parse_bbt(&out,(u8*)&b,512,250)==0); assert(out.table[0]==3 && out.table[1]==7);
+           assert(try_parse_bbt(&out,(u8*)&b,511,250)==-EINVAL);
+           b.header.checksum++; assert(try_parse_bbt(&out,(u8*)&b,512,250)==-EINVAL); b.header.checksum--;
+           b.header.size=251; b.header.checksum=bbt_checksum(&b,250); assert(try_parse_bbt(&out,(u8*)&b,512,250)==-EINVAL);
+           b.header.size=2; b.header.version=2; b.header.checksum=bbt_checksum(&b,250); assert(try_parse_bbt(&out,(u8*)&b,512,250)==-EINVAL);
+           struct bmt_table m={0}, mo={0}; memcpy(m.header.signature,"BMT",3); m.header.version=1; m.header.size=1; m.table[0].from=7; m.table[0].to=2000; m.header.checksum=bmt_checksum(&m,1);
+           assert(try_parse_bmt(&mo,(u8*)&m,sizeof(m))==0); m.header.checksum++; assert(try_parse_bmt(&mo,(u8*)&m,sizeof(m))==-EINVAL);
+           u8 f[4]={255,255,255,255}; assert(fdm_is_bad(f)==BB_GOOD && !fdm_is_mapped(f)); f[2]=1; assert(fdm_is_mapped(f)); f[0]=0; assert(fdm_is_bad(f)==BB_FACTORY_BAD && !fdm_is_mapped(f)); f[0]=0x55; assert(fdm_is_bad(f)==BB_WORN);
+           en75_bmt_m.validate_only=true; init_result=0; assert(pub_init(NULL)==0 && sync_calls==0);
+           init_result=-EIO; assert(pub_init(NULL)==-EIO && sync_calls==0);
+           en75_bmt_m.validate_only=false; assert(pub_init(NULL)==-EIO && sync_calls==0);
+           init_result=0; assert(pub_init(NULL)==0 && sync_calls==1);
+           puts("PASS: pub_init sync guard with mocked initialization and sync");
+           puts("PASS: BBT valid/sort, truncation, checksum, count and version; BMT valid/checksum; FDM good/mapped/factory/worn markers (synthetic, host endian)"); return 0;
+          }
+          '''
+          Path('/tmp/dx3300-nand-test.c').write_text(code)
+          subprocess.run(['cc','-std=gnu11','-O2','-Wall','-Wextra','-o','/tmp/dx3300-nand-test','/tmp/dx3300-nand-test.c'],check=True)
+          subprocess.run(['/tmp/dx3300-nand-test'],check=True)
+          # Static checks are not runtime proof.
+          assert 'if (!ret && !en75_bmt_m.validate_only)' in s
+          assert 'ctx->validate_only &&' in s
+          print('PASS: source guards present; real OOB/ECC and first boot remain unverified')
+          PYTEST
+          python3 /tmp/dx3300-nand-test.py | tee nand-host-tests.txt
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget ccache quilt xsltproc zstd
+          df -h
+      - name: Configure DX3300 native build with LuCI
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cp zyxel/ex3301-t0.config .config
+          sed -i '/^CONFIG_ALL_KMODS=/d; /^CONFIG_ALL_NONSHARED=/d; /^CONFIG_SDK=/d; /^CONFIG_AUTOREMOVE=/d' .config
+          sed -i 's/^CONFIG_TARGET_econet_en751627_DEVICE_zyxel_ex3301-t0=y$/CONFIG_TARGET_econet_en751627_DEVICE_zyxel_dx3300-t1-v2=y/' .config
+          make defconfig
+          grep -Fx 'CONFIG_TARGET_econet_en751627_DEVICE_zyxel_dx3300-t1-v2=y' .config
+          grep -Fx 'CONFIG_PACKAGE_luci=y' .config
+      - name: Compile actual DX3300 OpenWrt target
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" V=s 2>&1 | tee build-dx3300.log
+      - name: Collect compile evidence (no install images)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p compile-evidence
+          find build_dir -type f -iname '*dx3300*t1*v2*.dtb' -print | tee compile-evidence/dtb-list.txt
+          test -s compile-evidence/dtb-list.txt
+          while IFS= read -r f; do sha256sum "$f"; done < compile-evidence/dtb-list.txt > compile-evidence/dtb-sha256.txt
+          git diff --stat > compile-evidence/source-diff-stat.txt
+          git diff > compile-evidence/source-diff.patch
+          cp target/linux/econet/dts/en751627_zyxel_dx3300-t1-v2.dts compile-evidence/
+          printf '%s\n' 'COMPILE ONLY: diagnostic NAND, PCIe disabled; physical OOB/ECC, flash format and calibration unverified. DO NOT INSTALL.' > compile-evidence/README.txt
+      - name: Save logs and compile evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-V03-NAND-diagnostic-NOT-FIRMWARE
+          path: |
+            openwrt/build-dx3300.log
+            openwrt/nand-host-tests.txt
+            openwrt/.config
+            openwrt/compile-evidence/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
