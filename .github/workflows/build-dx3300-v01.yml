@@ -1,0 +1,176 @@
+name: DX3300-T1 v2 - V0.1 review
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout verified reference source
+        uses: actions/checkout@v4
+        with:
+          repository: ghahramani/openwrt
+          ref: 856da36236bbba90a14badfcb446c247e6f0764e
+          path: openwrt
+          persist-credentials: false
+      - name: Validate DX3300 review draft (no firmware build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          cat > review/board.dts.review <<'DTS'
+          // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+          /dts-v1/;
+
+          #include "en751627.dtsi"
+
+          /* Review-only board skeleton; NOT a flashable target.
+           * NAND, PCIe/Wi-Fi and board GPIOs are pending hardware validation.
+           */
+          / {
+              model = "Zyxel DX3300-T1 v2 (review draft)";
+              compatible = "zyxel,dx3300-t1-v2", "econet,en751627";
+
+              memory@0 {
+                  device_type = "memory";
+                  reg = <0x00000000 0x10000000>;
+              };
+
+              chosen {
+                  stdout-path = "/serial@1fbf0000:115200";
+              };
+          };
+
+          &nand { status = "disabled"; };
+          &pcie0 { status = "disabled"; };
+          &pcie1 { status = "disabled"; };
+
+          &ethernet { status = "okay"; };
+          &gmac0 { status = "okay"; };
+          &switch { status = "okay"; };
+          &gsw_port0 { status = "okay"; label = "lan1"; };
+          &gsw_port1 { status = "okay"; label = "lan2"; };
+          &gsw_port2 { status = "okay"; label = "lan3"; };
+          &gsw_port3 { status = "okay"; label = "lan4"; };
+          &gsw_port4 { status = "disabled"; };
+          DTS
+          cat > review/nand-evidence.json <<'JSON'
+          {
+            "status": "review only; sequential offsets are inferred, not independently measured",
+            "chip": "W25N02KV",
+            "id": "EF AA 22",
+            "physical_bytes": 268435456,
+            "erase_bytes": 131072,
+            "page_bytes": 2048,
+            "matrix_oob_bytes": 64,
+            "expected_reserve_blocks": 163,
+            "bbt_table_entries": null,
+            "partitions": [
+              {
+                "name": "bootloader",
+                "observed_size": "0x40000",
+                "inferred_offset": "0x0",
+                "inferred_end_exclusive": "0x40000"
+              },
+              {
+                "name": "romfile",
+                "observed_size": "0x40000",
+                "inferred_offset": "0x40000",
+                "inferred_end_exclusive": "0x80000"
+              },
+              {
+                "name": "tclinux",
+                "observed_size": "0x2800000",
+                "inferred_offset": "0x80000",
+                "inferred_end_exclusive": "0x2880000"
+              },
+              {
+                "name": "tclinux_slave",
+                "observed_size": "0x35e0000",
+                "inferred_offset": "0x2880000",
+                "inferred_end_exclusive": "0x5e60000"
+              },
+              {
+                "name": "wwan",
+                "observed_size": "0x100000",
+                "inferred_offset": "0x5e60000",
+                "inferred_end_exclusive": "0x5f60000"
+              },
+              {
+                "name": "data",
+                "observed_size": "0x400000",
+                "inferred_offset": "0x5f60000",
+                "inferred_end_exclusive": "0x6360000"
+              },
+              {
+                "name": "rom-d",
+                "observed_size": "0x100000",
+                "inferred_offset": "0x6360000",
+                "inferred_end_exclusive": "0x6460000"
+              },
+              {
+                "name": "misc",
+                "observed_size": "0x8600000",
+                "inferred_offset": "0x6460000",
+                "inferred_end_exclusive": "0xea60000"
+              },
+              {
+                "name": "Factory",
+                "observed_size": "0x80000",
+                "inferred_offset": "0xea60000",
+                "inferred_end_exclusive": "0xeae0000"
+              },
+              {
+                "name": "reservearea",
+                "observed_size": "0xc0000",
+                "inferred_offset": "0xeae0000",
+                "inferred_end_exclusive": "0xeba0000"
+              }
+            ],
+            "source_bmt_sha256": "bf9009796d78b56ab08cd99ec705805713bca6d757991389ed56dcef00eb2d9f"
+          }
+          JSON
+          python3 - <<'PYTEST' | tee review/report.txt
+          import hashlib, json, pathlib, re
+          root = pathlib.Path('openwrt/target/linux/econet')
+          e = json.loads(pathlib.Path('review/nand-evidence.json').read_text())
+          dts = pathlib.Path('review/board.dts.review').read_text()
+          soc = (root / 'dts/en751627.dtsi').read_text()
+          bmt = root / 'files/drivers/mtd/nand/en75_bmt.c'
+          assert hashlib.sha256(bmt.read_bytes()).hexdigest() == e['source_bmt_sha256'], 'Reference BMT source hash differs'
+          print('PASS: Reference NAND/BMT driver unchanged')
+          for label in re.findall(r'^&([a-zA-Z0-9_]+)\s*\{', dts, re.M):
+              assert re.search(r'\b' + re.escape(label) + r'\s*:', soc), f'Unknown DTS label: {label}'
+          for label in ('nand', 'pcie0', 'pcie1', 'gsw_port4'):
+              assert re.search(r'&' + label + r'\s*\{\s*status\s*=\s*"disabled"', dts), f'{label} must remain disabled in review'
+          for port in range(4):
+              assert re.search(r'&gsw_port' + str(port) + r'\s*\{[^}]*label\s*=\s*"lan' + str(port+1) + '"', dts), f'Unexpected LAN label {port}'
+          print('PASS: DTS label references and draft LAN mapping')
+          end = 0
+          for part in e['partitions']:
+              size = int(part['observed_size'], 16)
+              offset = int(part['inferred_offset'], 16)
+              assert size > 0 and size % e['erase_bytes'] == 0
+              assert offset == end and offset % e['erase_bytes'] == 0
+              end = offset + size
+              assert end == int(part['inferred_end_exclusive'], 16)
+          assert end <= e['physical_bytes']
+          reserve = e['physical_bytes'] - end
+          assert reserve == e['expected_reserve_blocks'] * e['erase_bytes']
+          print(f'PASS: Inferred layout arithmetic, end=0x{end:08x}, reserve={reserve // e["erase_bytes"]} blocks')
+          print('OPEN: Actual offsets, BBT table size, OOB/ECC compatibility, Wi-Fi calibration')
+          print('REVIEW ONLY: no dtc compilation, kernel build or flashable firmware')
+          PYTEST
+      - name: Save review report (not firmware)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-V01-review-NOT-FIRMWARE
+          path: review/
+          if-no-files-found: warn
+          retention-days: 7
