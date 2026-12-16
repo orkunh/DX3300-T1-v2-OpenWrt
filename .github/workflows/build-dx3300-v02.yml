@@ -1,0 +1,179 @@
+name: DX3300-T1 v2 - V0.2 native compile
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout proven reference source
+        uses: actions/checkout@v4
+        with:
+          repository: ghahramani/openwrt
+          ref: 856da36236bbba90a14badfcb446c247e6f0764e
+          path: openwrt
+          persist-credentials: false
+      - name: Apply DX3300 target patch
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/dx3300.patch <<'DXPATCH'
+          --- /dev/null
+          +++ b/target/linux/econet/dts/en751627_zyxel_dx3300-t1-v2.dts
+          @@ -0,0 +1,69 @@
+          +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+          +/dts-v1/;
+          +
+          +#include "en751627.dtsi"
+          +
+          +/* DX3300-T1 v2 compile-only board: NAND, PCIe and GPIOs are not
+          + * validated for this board. Never install images from this target.
+          + */
+          +/ {
+          +	model = "Zyxel DX3300-T1 v2 (compile-only)";
+          +	compatible = "zyxel,dx3300-t1-v2", "econet,en751627";
+          +
+          +	memory@0 {
+          +		device_type = "memory";
+          +		reg = <0x00000000 0x10000000>;
+          +	};
+          +
+          +	chosen {
+          +		stdout-path = "/serial@1fbf0000:115200";
+          +	};
+          +};
+          +
+          +&nand {
+          +	status = "disabled";
+          +};
+          +
+          +&pcie0 {
+          +	status = "disabled";
+          +};
+          +
+          +&pcie1 {
+          +	status = "disabled";
+          +};
+          +
+          +&ethernet {
+          +	status = "okay";
+          +};
+          +
+          +&gmac0 {
+          +	status = "okay";
+          +};
+          +
+          +&switch {
+          +	status = "okay";
+          +};
+          +
+          +&gsw_port0 {
+          +	status = "okay";
+          +	label = "lan1";
+          +};
+          +
+          +&gsw_port1 {
+          +	status = "okay";
+          +	label = "lan2";
+          +};
+          +
+          +&gsw_port2 {
+          +	status = "okay";
+          +	label = "lan3";
+          +};
+          +
+          +&gsw_port3 {
+          +	status = "okay";
+          +	label = "lan4";
+          +};
+          +
+          +&gsw_port4 {
+          +	status = "disabled";
+          +};
+          --- a/target/linux/econet/image/en751627.mk
+          +++ b/target/linux/econet/image/en751627.mk
+          @@ -11,3 +11,16 @@
+             DEVICE_PACKAGES := kmod-usb3 kmod-econet-eth kmod-mt7915e kmod-mt7915-firmware
+           endef
+           TARGET_DEVICES += zyxel_ex3301-t0
+          +
+          +# Compile-only target. Output images are NOT compatible installation files.
+          +define Device/zyxel_dx3300-t1-v2
+          +  DEVICE_VENDOR := Zyxel
+          +  DEVICE_MODEL := DX3300-T1 v2 (compile-only)
+          +  DEVICE_DTS := en751627_zyxel_dx3300-t1-v2
+          +  SUPPORTED_DEVICES := zyxel,dx3300-t1-v2
+          +  IMAGES := tclinux.trx sysupgrade.bin
+          +  IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
+          +  IMAGE/sysupgrade.bin := append-kernel | lzma | tclinux-trx | append-metadata
+          +  DEVICE_PACKAGES := kmod-usb3 kmod-econet-eth kmod-mt7915e kmod-mt7915-firmware
+          +endef
+          +TARGET_DEVICES += zyxel_dx3300-t1-v2
+          --- a/target/linux/econet/base-files/etc/board.d/02_network
+          +++ b/target/linux/econet/base-files/etc/board.d/02_network
+          @@ -7,6 +7,7 @@
+           	local board="$1"
+           
+           	case "$board" in
+          +	zyxel,dx3300-t1-v2|\
+           	dasan,h660gm-a-airtel|\
+           	dasan,h660gm-a-generic|\
+           	econet,en7528-generic|\
+          DXPATCH
+          git apply --check /tmp/dx3300.patch
+          git apply /tmp/dx3300.patch
+          printf '%s  %s\n' bf9009796d78b56ab08cd99ec705805713bca6d757991389ed56dcef00eb2d9f target/linux/econet/files/drivers/mtd/nand/en75_bmt.c | sha256sum -c -
+          sh -n target/linux/econet/base-files/etc/board.d/02_network
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget ccache quilt xsltproc zstd
+          df -h
+      - name: Configure DX3300 native build with LuCI
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cp zyxel/ex3301-t0.config .config
+          sed -i '/^CONFIG_ALL_KMODS=/d; /^CONFIG_ALL_NONSHARED=/d; /^CONFIG_SDK=/d; /^CONFIG_AUTOREMOVE=/d' .config
+          sed -i 's/^CONFIG_TARGET_econet_en751627_DEVICE_zyxel_ex3301-t0=y$/CONFIG_TARGET_econet_en751627_DEVICE_zyxel_dx3300-t1-v2=y/' .config
+          make defconfig
+          grep -Fx 'CONFIG_TARGET_econet_en751627_DEVICE_zyxel_dx3300-t1-v2=y' .config
+          grep -Fx 'CONFIG_PACKAGE_luci=y' .config
+      - name: Compile actual DX3300 OpenWrt target
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" V=s 2>&1 | tee build-dx3300.log
+      - name: Collect compile evidence (no install images)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p compile-evidence
+          find build_dir -type f -iname '*dx3300*t1*v2*.dtb' -print | tee compile-evidence/dtb-list.txt
+          test -s compile-evidence/dtb-list.txt
+          while IFS= read -r f; do sha256sum "$f"; done < compile-evidence/dtb-list.txt > compile-evidence/dtb-sha256.txt
+          git diff --stat > compile-evidence/source-diff-stat.txt
+          printf '%s\n' 'COMPILE ONLY: NAND and PCIe disabled; flash format and calibration not validated. DO NOT INSTALL.' > compile-evidence/README.txt
+      - name: Save logs and compile evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-V02-compile-only-NOT-FIRMWARE
+          path: |
+            openwrt/build-dx3300.log
+            openwrt/.config
+            openwrt/compile-evidence/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
