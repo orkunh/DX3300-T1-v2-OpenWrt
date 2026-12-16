@@ -55,7 +55,38 @@ jobs:
           set -euxo pipefail
           sudo matrix/tools/squashfs-tools/mksquashfs extracted output/matrix-v04-rootfs.squashfs -comp lzma -b 262144 -noappend -processors 2
           sudo matrix/tools/squashfs-tools/unsquashfs -d roundtrip output/matrix-v04-rootfs.squashfs
-          sudo diff -qr --no-dereference extracted roundtrip
+          sudo python3 - <<'PY'
+          import os, stat, hashlib
+          def snapshot(root):
+              entries = {}
+              links = {}
+              def walk(path, rel):
+                  s = os.lstat(path)
+                  kind = stat.S_IFMT(s.st_mode)
+                  attrs = tuple(sorted((k, os.getxattr(path, k, follow_symlinks=False)) for k in os.listxattr(path, follow_symlinks=False)))
+                  value = (kind, stat.S_IMODE(s.st_mode), s.st_uid, s.st_gid, attrs)
+                  if stat.S_ISREG(s.st_mode):
+                      with open(path, "rb") as f:
+                          value += (hashlib.file_digest(f, "sha256").hexdigest(),)
+                  elif stat.S_ISLNK(s.st_mode):
+                      value += (os.readlink(path),)
+                  elif stat.S_ISCHR(s.st_mode) or stat.S_ISBLK(s.st_mode):
+                      value += (os.major(s.st_rdev), os.minor(s.st_rdev))
+                  entries[rel] = value
+                  if not stat.S_ISDIR(s.st_mode) and s.st_nlink > 1:
+                      links.setdefault((s.st_dev, s.st_ino), []).append(rel)
+                  if stat.S_ISDIR(s.st_mode):
+                      for name in sorted(os.listdir(path)):
+                          walk(os.path.join(path, name), os.path.join(rel, name))
+              walk(root, ".")
+              return entries, sorted(tuple(sorted(v)) for v in links.values() if len(v)>1)
+          a, al = snapshot("extracted")
+          b, bl = snapshot("roundtrip")
+          differences = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+          if differences or al != bl:
+              raise SystemExit(f"Roundtrip mismatch: {differences[:30]}; hardlinks match={al == bl}")
+          print(f"PASS: {len(a)} paths verified including device numbers, permissions, ownership, xattrs, hardlinks and file hashes")
+          PY
           python3 - <<'PY'
           import pathlib, struct
           p=pathlib.Path("output/matrix-v04-rootfs.squashfs")
