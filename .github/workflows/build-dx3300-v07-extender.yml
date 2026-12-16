@@ -1,0 +1,269 @@
+name: DX3300 V0.7 - Dual-band extender profile LZMA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-dx3300-v07-extender.yml'
+permissions:
+  contents: read
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Matrix V17 reference
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev squashfs-tools lua5.1
+      - name: Build Matrix LZMA host tools from source
+        run: |
+          set -euxo pipefail
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+          ./mksquashfs -version
+      - name: Inspect reference and extract original root filesystem
+        run: |
+          set -euxo pipefail
+          mkdir -p output
+          python3 - <<'PY'
+          import struct, pathlib, hashlib
+          p = pathlib.Path("matrix/openwrt-15.5-zyxel-matrix-v-17-squashfs-sysupgrade.bin")
+          b = p.read_bytes()
+          assert len(b) == 25423540 and b[:4] == b"2RDH"
+          hdr, total = struct.unpack_from(">II", b, 4)
+          kernel_len, root_len = struct.unpack_from(">II", b, 80)
+          off = hdr + kernel_len
+          assert hdr == 372 and off == 3927728 and b[off:off+4] == b"hsqs"
+          assert struct.unpack_from("<H", b, off+20)[0] == 2
+          used = struct.unpack_from("<Q", b, off+40)[0]
+          assert 96 <= used <= len(b)-off
+          pathlib.Path("output/reference-rootfs.squashfs").write_bytes(b[off:off+used])
+          pathlib.Path("output/reference-kernel.lzma").write_bytes(b[hdr:off])
+          pathlib.Path("output/reference-info.txt").write_text(f"Reference SHA256: {hashlib.sha256(b).hexdigest()}\nRootFS compression ID: 2 (LZMA)\nRootFS offset: {off}\nRootFS bytes used: {used}\n")
+          PY
+          sudo matrix/tools/squashfs-tools/unsquashfs -d extracted output/reference-rootfs.squashfs
+      - name: Add authenticated LuCI extender status page
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_extender.lua <<'LUA'
+          module("luci.controller.dx3300_extender", package.seeall)
+          function index()
+              entry({"admin", "network", "dx3300_extender"}, call("action_status"), _("Extender Status"), 91)
+          end
+          function action_status()
+              local fs = require "nixio.fs"
+              local rows = {}
+              local interfaces = {
+                  {"apcli0", "Client interface"},
+                  {"apclii0", "Client interface"},
+                  {"ra0", "Access point interface"},
+                  {"rai0", "Access point interface"},
+                  {"rai5", "Access point interface"}
+              }
+              for _, iface in ipairs(interfaces) do
+                  local base = "/sys/class/net/" .. iface[1] .. "/"
+                  local state = fs.readfile(base .. "operstate")
+                  state = state and state:match("^%s*(%a+)%s*$") or nil
+                  if state ~= "up" and state ~= "down" and state ~= "dormant" and state ~= "unknown" and state ~= "lowerlayerdown" then
+                      state = "unavailable"
+                  end
+                  local carrier = fs.readfile(base .. "carrier")
+                  carrier = carrier and carrier:match("^%s*([01])%s*$") or nil
+                  rows[#rows + 1] = {name=iface[1], role=iface[2], state=state, carrier=carrier or "unknown"}
+              end
+              require("luci.template").render("dx3300/extender_status", {rows=rows})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/extender_status.htm <<'HTM'
+          <%+header%>
+          <h2><%:Extender Status%></h2>
+          <p><%:Read-only interface status. Interface up does not prove Internet connectivity or association. Radio band mapping requires device verification.%></p>
+          <table class="cbi-section-table">
+            <tr class="cbi-section-table-titles"><th><%:Interface%></th><th><%:Role%></th><th><%:State%></th><th><%:Carrier%></th></tr>
+            <% for _, row in ipairs(rows) do %>
+            <tr><td><%=row.name%></td><td><%=row.role%></td><td><%=row.state%></td><td><%=row.carrier%></td></tr>
+            <% end %>
+          </table>
+          <%+footer%>
+          HTM
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_extender.lua
+          lua5.1 - <<'LUA'
+          local rendered, registered
+          function entry(path, target, title, order)
+              assert(path[1] == "admin" and path[2] == "network")
+              registered = true
+          end
+          function call(name) return name end
+          function _(s) return s end
+          package.loaded["nixio.fs"] = {readfile=function(path)
+              if path == "/sys/class/net/apcli0/operstate" then return "up\n" end
+              if path == "/sys/class/net/apcli0/carrier" then return "1\n" end
+              return nil
+          end}
+          package.loaded["luci.template"] = {render=function(name, data)
+              assert(name == "dx3300/extender_status")
+              assert(#data.rows == 5)
+              assert(data.rows[1].state == "up" and data.rows[1].carrier == "1")
+              assert(data.rows[2].state == "unavailable")
+              rendered = true
+          end}
+          dofile("overlay/usr/lib/lua/luci/controller/dx3300_extender.lua")
+          luci.controller.dx3300_extender.index()
+          luci.controller.dx3300_extender.action_status()
+          assert(registered and rendered)
+          print("PASS: authenticated menu path and mocked interface status")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_extender.lua extracted/usr/lib/lua/luci/controller/dx3300_extender.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/extender_status.htm extracted/usr/lib/lua/luci/view/dx3300/extender_status.htm
+      - name: Add dual-band extender configuration profile
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/etc/config overlay/usr/lib/lua/luci/model/cbi overlay/usr/lib/lua/luci/model/dx3300
+          cat > overlay/etc/config/dx3300_extender <<'UCI'
+          config extender 'uplink'
+              option band '2g'
+              option ssid ''
+              option bssid ''
+              option channel ''
+          UCI
+          cat > overlay/usr/lib/lua/luci/model/dx3300/profile.lua <<'LUA'
+          local M = {}
+          function M.band(v)
+              if v == "2g" or v == "5g" then return v end
+          end
+          function M.ssid(v)
+              if type(v) == "string" and #v >= 1 and #v <= 32 and not v:find("[%z\1-\31\127]") then return v end
+          end
+          function M.bssid(v)
+              if v == "" or v == nil then return "" end
+              if type(v) == "string" and v:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") then
+                  local first = tonumber(v:sub(1,2), 16)
+                  if first % 2 == 0 and v ~= "00:00:00:00:00:00" then return v:lower() end
+              end
+          end
+          function M.channel(v, band)
+              if v == "" or v == nil then return "" end
+              if type(v) ~= "string" or not v:match("^%d+$") then return nil end
+              local c = tonumber(v)
+              if band == "2g" and c >= 1 and c <= 13 then return tostring(c) end
+              local allowed = {[36]=true,[40]=true,[44]=true,[48]=true,[52]=true,[56]=true,[60]=true,[64]=true,[100]=true,[104]=true,[108]=true,[112]=true,[116]=true,[120]=true,[124]=true,[128]=true,[132]=true,[136]=true,[140]=true,[144]=true,[149]=true,[153]=true,[157]=true,[161]=true,[165]=true}
+              if band == "5g" and allowed[c] then return tostring(c) end
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua <<'LUA'
+          local p = require "luci.model.dx3300.profile"
+          local m = Map("dx3300_extender", translate("Extender Profile"),
+              translate("Save a planned uplink profile only. Does not connect, change routing, or activate radios. Country and driver support must be checked before activation."))
+          local s = m:section(NamedSection, "uplink", "extender", translate("Uplink"))
+          s.addremove = false
+          local band = s:option(ListValue, "band", translate("Uplink band"))
+          band:value("2g", "2.4 GHz")
+          band:value("5g", "5 GHz")
+          band.rmempty = false
+          function band.validate(self, v) return p.band(v) or nil, translate("Invalid band") end
+          local ssid = s:option(Value, "ssid", translate("Parent network SSID"))
+          ssid.rmempty = false
+          function ssid.validate(self, v) return p.ssid(v) or nil, translate("SSID must contain 1-32 bytes without control characters") end
+          local bssid = s:option(Value, "bssid", translate("Parent BSSID (optional)"))
+          function bssid.validate(self, v) return p.bssid(v), translate("Invalid unicast BSSID") end
+          local channel = s:option(Value, "channel", translate("Channel (optional)"))
+          function channel.validate(self, v, section)
+              local b = band:formvalue(section) or band:cfgvalue(section)
+              return p.channel(v, b), translate("Invalid channel for selected band")
+          end
+          return m
+          LUA
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p = Path("extracted/usr/lib/lua/luci/controller/dx3300_extender.lua")
+          s = p.read_text()
+          anchor = '    entry({"admin", "network", "dx3300_extender"}, call("action_status"), _("Extender Status"), 91)'
+          assert s.count(anchor) == 1
+          p.write_text(s.replace(anchor, anchor + '\n    entry({"admin", "network", "dx3300_extender_profile"}, cbi("dx3300_extender_profile"), _("Extender Profile"), 92)'))
+          PY
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/profile.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua
+          luac5.1 -p extracted/usr/lib/lua/luci/controller/dx3300_extender.lua
+          lua5.1 - <<'LUA'
+          local p = dofile("overlay/usr/lib/lua/luci/model/dx3300/profile.lua")
+          assert(p.band("2g") and p.band("5g") and not p.band("other"))
+          assert(p.ssid("My Wi-Fi") and p.ssid(string.rep("a",32)))
+          assert(not p.ssid("") and not p.ssid(string.rep("a",33)) and not p.ssid("bad\nname"))
+          assert(p.bssid("02:11:22:AA:BB:CC") == "02:11:22:aa:bb:cc")
+          assert(not p.bssid("01:11:22:33:44:55") and not p.bssid("00:00:00:00:00:00"))
+          assert(p.channel("6","2g") == "6" and p.channel("36","5g") == "36")
+          assert(not p.channel("36","2g") and not p.channel("6","5g"))
+          assert(p.channel("","5g") == "" and not p.channel("999","5g"))
+          print("PASS: dual-band extender profile validation")
+          LUA
+          sudo install -D -o root -g root -m 0600 overlay/etc/config/dx3300_extender extracted/etc/config/dx3300_extender
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/profile.lua extracted/usr/lib/lua/luci/model/dx3300/profile.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua extracted/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua
+      - name: Rebuild LZMA rootfs
+        run: |
+          set -euxo pipefail
+          sudo matrix/tools/squashfs-tools/mksquashfs extracted output/matrix-v07-rootfs.squashfs -comp lzma -b 262144 -noappend -processors 2
+          sudo matrix/tools/squashfs-tools/unsquashfs -d roundtrip output/matrix-v07-rootfs.squashfs
+          sudo python3 - <<'PY'
+          import os, stat, hashlib
+          def snapshot(root):
+              entries = {}
+              links = {}
+              def walk(path, rel):
+                  s = os.lstat(path)
+                  kind = stat.S_IFMT(s.st_mode)
+                  attrs = tuple(sorted((k, os.getxattr(path, k, follow_symlinks=False)) for k in os.listxattr(path, follow_symlinks=False)))
+                  value = (kind, stat.S_IMODE(s.st_mode), s.st_uid, s.st_gid, attrs)
+                  if stat.S_ISREG(s.st_mode):
+                      with open(path, "rb") as f:
+                          value += (hashlib.file_digest(f, "sha256").hexdigest(),)
+                  elif stat.S_ISLNK(s.st_mode):
+                      value += (os.readlink(path),)
+                  elif stat.S_ISCHR(s.st_mode) or stat.S_ISBLK(s.st_mode):
+                      value += (os.major(s.st_rdev), os.minor(s.st_rdev))
+                  entries[rel] = value
+                  if not stat.S_ISDIR(s.st_mode) and s.st_nlink > 1:
+                      links.setdefault((s.st_dev, s.st_ino), []).append(rel)
+                  if stat.S_ISDIR(s.st_mode):
+                      for name in sorted(os.listdir(path)):
+                          walk(os.path.join(path, name), os.path.join(rel, name))
+              walk(root, ".")
+              return entries, sorted(tuple(sorted(v)) for v in links.values() if len(v)>1)
+          a, al = snapshot("extracted")
+          b, bl = snapshot("roundtrip")
+          differences = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+          if differences or al != bl:
+              raise SystemExit(f"Roundtrip mismatch: {differences[:30]}; hardlinks match={al == bl}")
+          print(f"PASS: {len(a)} paths verified including device numbers, permissions, ownership, xattrs, hardlinks and file hashes")
+          PY
+          python3 - <<'PY'
+          import pathlib, struct
+          p=pathlib.Path("output/matrix-v07-rootfs.squashfs")
+          b=p.read_bytes()
+          assert b[:4]==b"hsqs"
+          assert struct.unpack_from("<H",b,20)[0]==2
+          assert struct.unpack_from("<I",b,12)[0]==262144
+          assert struct.unpack_from("<HH",b,28)==(4,0)
+          assert p.stat().st_size <= 22806532
+          print("PASS: SquashFS 4.0 LZMA, 256 KiB blocks, fits observed OEM rootfs size")
+          PY
+          printf '%s\n' 'ROOTFS BUILD ONLY. Adds authenticated LuCI extender status and staged dual-band profile. No radio or routing changes. OEM kernel preserved. No flashable BIN. Live UI and hardware not validated.' > output/README.txt
+          sha256sum output/*.squashfs output/*.lzma > output/sha256sums
+      - name: Save build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-V07-EXTENDER-ROOTFS-NOT-FLASHABLE
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7
