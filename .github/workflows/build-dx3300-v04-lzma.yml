@@ -1,0 +1,79 @@
+name: DX3300 V0.4 - Matrix V17 LZMA rootfs
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-dx3300-v04-lzma.yml'
+permissions:
+  contents: read
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Matrix V17 reference
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev squashfs-tools
+      - name: Build Matrix LZMA host tools from source
+        run: |
+          set -euxo pipefail
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+          ./mksquashfs -version
+      - name: Inspect reference and extract original root filesystem
+        run: |
+          set -euxo pipefail
+          mkdir -p output
+          python3 - <<'PY'
+          import struct, pathlib, hashlib
+          p = pathlib.Path("matrix/openwrt-15.5-zyxel-matrix-v-17-squashfs-sysupgrade.bin")
+          b = p.read_bytes()
+          assert len(b) == 25423540 and b[:4] == b"2RDH"
+          hdr, total = struct.unpack_from(">II", b, 4)
+          kernel_len, root_len = struct.unpack_from(">II", b, 80)
+          off = hdr + kernel_len
+          assert hdr == 372 and off == 3927728 and b[off:off+4] == b"hsqs"
+          assert struct.unpack_from("<H", b, off+20)[0] == 2
+          used = struct.unpack_from("<Q", b, off+40)[0]
+          assert 96 <= used <= len(b)-off
+          pathlib.Path("output/reference-rootfs.squashfs").write_bytes(b[off:off+used])
+          pathlib.Path("output/reference-kernel.lzma").write_bytes(b[hdr:off])
+          pathlib.Path("output/reference-info.txt").write_text(f"Reference SHA256: {hashlib.sha256(b).hexdigest()}\nRootFS compression ID: 2 (LZMA)\nRootFS offset: {off}\nRootFS bytes used: {used}\n")
+          PY
+          sudo matrix/tools/squashfs-tools/unsquashfs -d extracted output/reference-rootfs.squashfs
+      - name: Rebuild LZMA rootfs
+        run: |
+          set -euxo pipefail
+          sudo matrix/tools/squashfs-tools/mksquashfs extracted output/matrix-v04-rootfs.squashfs -comp lzma -b 262144 -noappend -processors 2
+          sudo matrix/tools/squashfs-tools/unsquashfs -d roundtrip output/matrix-v04-rootfs.squashfs
+          sudo diff -qr --no-dereference extracted roundtrip
+          python3 - <<'PY'
+          import pathlib, struct
+          p=pathlib.Path("output/matrix-v04-rootfs.squashfs")
+          b=p.read_bytes()
+          assert b[:4]==b"hsqs"
+          assert struct.unpack_from("<H",b,20)[0]==2
+          assert struct.unpack_from("<I",b,12)[0]==262144
+          assert struct.unpack_from("<HH",b,28)==(4,0)
+          assert p.stat().st_size <= 22806532
+          print("PASS: SquashFS 4.0 LZMA, 256 KiB blocks, fits observed OEM rootfs size")
+          PY
+          printf '%s\n' 'ROOTFS BUILD ONLY. OEM kernel preserved separately. Not a flashable BIN. Full image packaging, metadata and physical device compatibility not validated.' > output/README.txt
+          sha256sum output/*.squashfs output/*.lzma > output/sha256sums
+      - name: Save build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-V04-LZMA-ROOTFS-NOT-FLASHABLE
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7
