@@ -16,9 +16,16 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
-          run-id: 50050608035
+          run-id: 50130754457
           github-token: ${{ github.token }}
           path: output
+      - name: Retrieve independent assembled filesystem audit
+        uses: actions/download-artifact@v4
+        with:
+          name: MATRIX-V17-ASSEMBLED-INTEGRATION-AUDIT
+          run-id: 50131259705
+          github-token: ${{ github.token }}
+          path: audit
       - name: Verify build checksums
         run: sha256sum -c output/sha256sums
       - name: Produce offline binary candidate and release report
@@ -32,6 +39,10 @@ jobs:
           p=Path("output")
           dest=Path("candidate")
           gates=json.loads((p/"hybrid-release-gates.json").read_text())
+          audit=json.loads(Path("audit/integration.json").read_text())
+          assert audit["host_integration_verified"] is True
+          assert audit["protected_oem_files_unchanged"] is True
+          assert audit["flashable"] is False
           assert gates["host_build_verified"] is True
           assert gates["release_allowed"] is False
           k=(p/"reference-kernel.lzma").read_bytes()
@@ -49,12 +60,13 @@ jobs:
           assert len(k)+len(r)<=41943040
           # A raw host-only binary for component integration, not a device update.
           # No OEM header, signature, authorization metadata or flash commands.
-          target=dest/"DX3300-Hybrid-OFFLINE-NOT-FLASHABLE.bin"
+          target=dest/"DX3300-Matrix-V17-R9-OFFLINE-NOT-FLASHABLE.bin"
           target.write_bytes(k+r)
           data=target.read_bytes()
           assert data[:len(k)]==k and data[len(k):]==r
           report={
-              "source_run":50050608035,
+              "source_run":50130754457,
+              "integration_audit_run":50131259705,
               "format":"raw kernel and rootfs components; not an update container",
               "kernel_sha256":sha(k),"rootfs_sha256":sha(r),
               "kernel_bytes":len(k),"rootfs_bytes":len(r),
