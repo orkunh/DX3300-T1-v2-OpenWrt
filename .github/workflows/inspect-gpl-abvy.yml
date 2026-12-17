@@ -1,0 +1,77 @@
+name: GPL ABVY 3.4 - source inventory
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/inspect-gpl-abvy.yml'
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Download original GPL and verify provenance
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          curl --fail --location --retry 3 --max-time 900 --output gpl.zip 'https://github.com/orkunh/DX3300-T1-v2-OpenWrt/releases/download/gpl-abvy-3.4/V550ABVY3.4C0_GPL.zip'
+          test "$(stat -c %s gpl.zip)" = 1235515732
+          echo '0692856aed5c570e63498d392fc8ec4bc0c36148c97f4ad325f4cc9d45467117  gpl.zip' | sha256sum -c -
+      - name: Inspect archive directory without executing source or tools
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile, pathlib, collections, json, re, stat
+          report=pathlib.Path("report")
+          patterns={
+              "build_metadata":r"(^|/)(makefile[^/]*|kconfig[^/]*|configure(\.ac)?|cmakelists\.txt|readme[^/]*|.*\.mk)$",
+              "toolchain_compression":r"toolchain|cross.compile|squashfs|lzma|busybox",
+              "wireless":r"wireless|wlan|wifi|mt7915|mt7916|apcli|netifd|luci",
+              "dsl_network":r"vdsl|adsl|/dsl|ptm|pppoe|vlan|dhcp|/ppp|/atm",
+              "led_gpio":r"(^|[/_.-])(leds?|gpio)([/_.-]|$)",
+              "nand_storage":r"nand|(^|[/_.-])(mtd|ecc|oob|bmt|bbt)([/_.-]|$)",
+              "license":r"(^|/)(copying[^/]*|license[^/]*|notice[^/]*|gpl[^/]*)$",
+          }
+          with zipfile.ZipFile("gpl.zip") as z:
+              files=[i for i in z.infolist() if not i.is_dir()]
+              roots=collections.Counter(i.filename.split("/")[0] for i in files)
+              categories={k:[] for k in patterns}
+              nested=[]
+              flagged=[]
+              for i in files:
+                  n=i.filename
+                  p=pathlib.PurePosixPath(n)
+                  if p.is_absolute() or ".." in p.parts or "\\" in n or stat.S_ISLNK(i.external_attr >> 16):
+                      flagged.append(n)
+                  if re.search(r"\.(zip|tar|tar\.gz|tar\.bz2|tar\.xz|tgz|tbz2|txz|7z|rar)$",n,re.I):
+                      nested.append({"path":n,"bytes":i.file_size})
+                  for k,pat in patterns.items():
+                      if re.search(pat,n,re.I):
+                          categories[k].append(n)
+              summary={
+                  "archive":"V550ABVY3.4C0_GPL.zip",
+                  "sha256_verified":True,
+                  "file_count":len(files),
+                  "total_uncompressed_bytes":sum(i.file_size for i in files),
+                  "top_level":dict(roots.most_common(100)),
+                  "category_counts":{k:len(v) for k,v in categories.items()},
+                  "nested_archive_count":len(nested),
+                  "unsafe_path_or_symlink_count":len(flagged),
+                  "scope":"outer archive directory only; no extraction or tool execution"
+              }
+              (report/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+              (report/"category-paths.json").write_text(json.dumps({k:v[:2000] for k,v in categories.items()},indent=2)+"\n")
+              (report/"nested-archives.json").write_text(json.dumps(nested,indent=2)+"\n")
+              print(json.dumps(summary,indent=2))
+              for k,v in categories.items():
+                  print(k, json.dumps(v[:12]))
+              print("Nested archives:",json.dumps(nested[:30]))
+          PY
+      - name: Upload inventory reports only
+        uses: actions/upload-artifact@v4
+        with:
+          name: ABVY34-GPL-SOURCE-INVENTORY
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
