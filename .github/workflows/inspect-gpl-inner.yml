@@ -1,0 +1,90 @@
+name: GPL ABVY 3.4 - inner source inventory
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/inspect-gpl-inner.yml'
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Retrieve verified original GPL
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          curl --fail --location --retry 3 --max-time 900 --output gpl.zip 'https://github.com/orkunh/DX3300-T1-v2-OpenWrt/releases/download/gpl-abvy-3.4/V550ABVY3.4C0_GPL.zip'
+          echo '0692856aed5c570e63498d392fc8ec4bc0c36148c97f4ad325f4cc9d45467117  gpl.zip' | sha256sum -c -
+      - name: Stream inner tar metadata and classify source areas
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile, tarfile, pathlib, re, json, collections, hashlib
+          out=pathlib.Path("report")
+          patterns={
+              "build_docs":r"(^|/)(readme[^/]*|install[^/]*|makefile[^/]*|.*\.mk|kconfig[^/]*)$",
+              "compression":r"squashfs|lzma|mksquashfs|unsquashfs",
+              "wifi":r"mt7915|mt7916|apcli|wireless|wlan|wifi|netifd|luci",
+              "dsl":r"vdsl|adsl|/dsl|ptm|pppoe|vlan|dhcp|/ppp/",
+              "led_gpio":r"(^|[/_.-])(leds?|gpio)([/_.-]|$)",
+              "nand":r"nand|(^|[/_.-])(mtd|ecc|oob|bmt|bbt)([/_.-]|$)",
+              "platform":r"econet|en7516|en75|tc3162|mediatek",
+              "licenses":r"(^|/)(copying[^/]*|license[^/]*|notice[^/]*)$"
+          }
+          compiled={k:re.compile(v,re.I) for k,v in patterns.items()}
+          hits={k:[] for k in patterns}
+          counts=collections.Counter()
+          roots=collections.Counter()
+          dirs=collections.Counter()
+          archives=[]
+          total=0
+          size=0
+          with zipfile.ZipFile("gpl.zip") as z:
+              readme="V550ABVY3.4C0_GPL/README.txt"
+              info=z.getinfo(readme)
+              assert info.file_size<=65536
+              # Store only official documentation for later review; never execute it.
+              (out/"vendor-readme.txt").write_bytes(z.read(readme))
+              with z.open("V550ABVY3.4C0_GPL/V550ABVY3.4C0_GPL.tar.gz") as stream:
+                  with tarfile.open(fileobj=stream,mode="r|gz") as t:
+                      for m in t:
+                          p=pathlib.PurePosixPath(m.name)
+                          if p.is_absolute() or ".." in p.parts:
+                              counts["unsafe_path"]+=1
+                              continue
+                          if not m.isfile():
+                              if m.issym() or m.islnk(): counts["links"]+=1
+                              continue
+                          total+=1
+                          size+=m.size
+                          if total>2000000 or size>30*1024**3:
+                              raise RuntimeError("Inventory limits exceeded")
+                          n=str(p)
+                          roots["/".join(p.parts[:2])]+=1
+                          dirs["/".join(p.parts[:4])]+=1
+                          if re.search(r"\.(zip|tar|tar\.gz|tar\.bz2|tar\.xz|tgz|tbz2|txz|7z)$",n,re.I):
+                              if len(archives)<10000: archives.append({"path":n,"bytes":m.size})
+                              counts["nested_archives"]+=1
+                          for k,pat in compiled.items():
+                              if pat.search(n):
+                                  counts[k]+=1
+                                  if len(hits[k])<4000:
+                                      hits[k].append(n)
+          summary={"files":total,"uncompressed_bytes":size,"top_directories":dict(roots.most_common(50)),"subdirectories":dict(dirs.most_common(70)),"counts":dict(counts),"method":"streamed tar inventory; no extracted or executed binaries"}
+          (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          (out/"source-paths.json").write_text(json.dumps(hits,indent=2)+"\n")
+          (out/"nested-archives.json").write_text(json.dumps(archives,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          for k,v in hits.items():
+              print(k,json.dumps(v[:20]))
+          print("Nested archives:",json.dumps(archives[:50]))
+          PY
+      - name: Store source inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: ABVY34-INNER-SOURCE-INVENTORY
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
