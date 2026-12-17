@@ -20,3 +20,8 @@
 - GPL archive verified by SHA-256; OEM component names and Matrix reference inventory compared.
 - Matrix network selection UI patch passed Lua syntax and network-name encoding tests in workflow run 50126164694.
 - No device-side test of this patch and no installable new BIN have been verified.
+
+## OEM PTM source findings (run 50127948767)
+- GPL `target/linux/en75xx/base-files-econet/etc/init.d/rcS`, lines 618–620, contains consecutive DMT and PTM module initialization followed by bringing up nas8. The miniboot counterpart has the same sequence at lines 585–587.
+- The same rcS mentions nas10 in a separate branch. The scan did not locate the earlier device-specific nas9 initialization sequence. Do not assume nas8, nas9 and nas10 are interchangeable.
+- Add a read-only LuCI diagnostic for synchronization, PTM module presence and interface counters before changing active WAN settings. A detected interface or synchronized line does not demonstrate PPPoE connectivity.
