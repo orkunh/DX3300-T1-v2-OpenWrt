@@ -818,6 +818,50 @@ jobs:
           LUA
           sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua extracted/usr/lib/lua/luci/model/dx3300/reconnect.lua
           printf '%s\n' 'Pure reconnect decision policy installed; host tests only. No scheduler, persistent credentials, device actions or automatic startup enabled. Runtime verification remains required.' > output/reconnect-policy.txt
+      - name: Integrate tested Matrix backhaul UI correction
+        run: |
+          set -euo pipefail
+          mkdir -p ui-check
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import re, hashlib, json, difflib
+          p=Path("extracted/usr/lib/lua/luci/model/cbi/mesh_backhaul.lua")
+          assert p.is_file() and not p.is_symlink()
+          before=p.read_text()
+          old_line=next((l for l in before.splitlines() if "var safeSsid = net.ssid.replace(" in l),None)
+          assert old_line and before.count(old_line)==1
+          indent=old_line[:len(old_line)-len(old_line.lstrip())]
+          helper='function escapeText(value) { return String(value == null ? "" : value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\\x27/g, "&#39;"); }'
+          after=before.replace(old_line,indent+helper,1)
+          old_button=next((l for l in after.splitlines() if "onclick=" in l and "selectWifi(" in l and "safeSsid" in l),None)
+          assert old_button and after.count(old_button)==1
+          pad=old_button[:len(old_button)-len(old_button.lstrip())]
+          new_button=pad+"""'<td style="padding:8px;"><button type="button" class="btn cbi-button cbi-button-apply" data-ssid="' + escapeText(net.ssid) + '" data-bssid="' + escapeText(net.bssid) + '" data-channel="' + escapeText(net.channel) + '" onclick="selectWifi(this.getAttribute(\\'data-ssid\\'), this.getAttribute(\\'data-bssid\\'), this.getAttribute(\\'data-channel\\'))">Select</button></td>' +"""
+          after=after.replace(old_button,new_button,1)
+          after,n=re.subn(r"\+\s*net\.(ssid|bssid|channel|signal|security|rssi|auth|encryption)\s*\+",lambda m:"+ escapeText(net."+m.group(1)+") +",after)
+          assert n>=2 and "safeSsid" not in after
+          assert after.count("data-ssid=")==1
+          # Confirm the existing selected-network fields are not changed.
+          assert 'function selectWifi(ssid, bssid, channel)' in after
+          p.write_text(after)
+          out=Path("ui-check")
+          (out/"mesh_backhaul.lua").write_text(after)
+          (out/"mesh_backhaul.patch").write_text("".join(difflib.unified_diff(before.splitlines(True),after.splitlines(True),fromfile="a/mesh_backhaul.lua",tofile="b/mesh_backhaul.lua")))
+          (out/"escape-test.js").write_text(helper+'''
+          const assert = require("node:assert/strict");
+          assert.equal(escapeText("Home Wi-Fi"), "Home Wi-Fi");
+          assert.equal(escapeText("Orkun's Wi-Fi"), "Orkun&#39;s Wi-Fi");
+          assert.equal(escapeText('A "quoted" name & B'), 'A &quot;quoted&quot; name &amp; B');
+          assert.equal(escapeText("A < B"), "A &lt; B");
+          assert.equal(escapeText(null), "");
+          console.log("PASS: network name and attribute encoding");
+          ''')
+          (out/"summary.json").write_text(json.dumps({"scope":"Matrix V17 network selection UI only","changed_file":str(p),"before_sha256":hashlib.sha256(before.encode()).hexdigest(),"after_sha256":hashlib.sha256(after.encode()).hexdigest(),"escaped_display_fields":n,"limits":"Does not implement dual-band radio activation, fix DSL, change firewall, or produce an installable firmware. Device testing required."},indent=2)+"\n")
+          print((out/"summary.json").read_text())
+          PY
+          luac5.1 -p ui-check/mesh_backhaul.lua
+          node ui-check/escape-test.js
+          cp ui-check/mesh_backhaul.patch ui-check/summary.json output/
       - name: Rebuild LZMA rootfs
         run: |
           set -euxo pipefail
@@ -903,6 +947,8 @@ jobs:
               "dhcp_nat_activation_verified":False,
               "auto_reconnect_policy_host_tested":True,
               "auto_reconnect_implemented":False,
+              "matrix_backhaul_ui_encoding_host_tested":True,
+              "dsl_nas9_initialization_verified":False,
               "supported_update_container_and_authentication_verified":False,
               "release_allowed":False
           }
