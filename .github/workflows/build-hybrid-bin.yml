@@ -1,0 +1,81 @@
+name: DX3300 Hybrid - offline BIN candidate
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-hybrid-bin.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  offline-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Retrieve verified hybrid components
+        uses: actions/download-artifact@v4
+        with:
+          name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
+          run-id: 50050608035
+          github-token: ${{ github.token }}
+          path: output
+      - name: Verify build checksums
+        run: sha256sum -c output/sha256sums
+      - name: Produce offline binary candidate and release report
+        run: |
+          set -euxo pipefail
+          mkdir -p candidate
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, struct, json, lzma
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          p=Path("output")
+          dest=Path("candidate")
+          gates=json.loads((p/"hybrid-release-gates.json").read_text())
+          assert gates["host_build_verified"] is True
+          assert gates["release_allowed"] is False
+          k=(p/"reference-kernel.lzma").read_bytes()
+          r=(p/"dx3300-hybrid-rootfs.squashfs").read_bytes()
+          assert sha(k)=="756817fac995ab51c05b424c734f9e539af92ef8ff0630ac4769086e57f1e38f"
+          dec=lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+          assert len(dec.decompress(k,max_length=64*1024*1024))==15570880
+          assert dec.eof and not dec.unused_data
+          assert r[:4]==b"hsqs"
+          assert struct.unpack_from("<H",r,20)[0]==2
+          assert struct.unpack_from("<I",r,12)[0]==262144
+          assert struct.unpack_from("<HH",r,28)==(4,0)
+          used=struct.unpack_from("<Q",r,40)[0]
+          assert 96<=used<=len(r)<=22806532
+          assert len(k)+len(r)<=41943040
+          # A raw host-only binary for component integration, not a device update.
+          # No OEM header, signature, authorization metadata or flash commands.
+          target=dest/"DX3300-Hybrid-OFFLINE-NOT-FLASHABLE.bin"
+          target.write_bytes(k+r)
+          data=target.read_bytes()
+          assert data[:len(k)]==k and data[len(k):]==r
+          report={
+              "source_run":50050608035,
+              "format":"raw kernel and rootfs components; not an update container",
+              "kernel_sha256":sha(k),"rootfs_sha256":sha(r),
+              "kernel_bytes":len(k),"rootfs_bytes":len(r),
+              "binary_bytes":len(data),"binary_sha256":sha(data),
+              "kernel_compression":"LZMA","rootfs_compression":"LZMA",
+              "flashable":False,"vendor_update_header_present":False,
+              "authentication_verified":False,
+              "release_gates":gates
+          }
+          (dest/"manifest.json").write_text(json.dumps(report,indent=2)+"\n")
+          (dest/"README.txt").write_text("OFFLINE COMPONENT BIN ONLY. NOT A FIRMWARE UPDATE. DO NOT FLASH.\nA supported update container and authorized signing/verification method are still required.\n")
+          print(json.dumps(report,indent=2))
+          print("PASS: hybrid offline binary assembled and both components verified")
+          PY
+          cd candidate
+          sha256sum *.bin manifest.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Upload offline candidate only
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-HYBRID-OFFLINE-BIN-NOT-FLASHABLE
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
