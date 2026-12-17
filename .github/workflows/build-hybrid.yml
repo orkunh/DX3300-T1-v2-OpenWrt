@@ -1037,6 +1037,100 @@ jobs:
           sudo install -D -o root -g root -m 0644 overlay/usr/libexec/dx3300-ptm-init extracted/usr/libexec/dx3300-ptm-init
           test ! -e extracted/etc/rc.d/S98dx3300_ptm
           printf '%s\n' 'Optional PTM initialization staged; disabled by default with no boot link. Existing WAN, NAT, and DSL settings untouched. Device validation required.' > output/ptm-init.txt
+      - name: Add explicit DSL WAN PPPoE configuration in LuCI
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/model/cbi
+          cat > overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua <<'LUA'
+          local M = {}
+          local bases = {nas8=true,nas9=true,nas10=true}
+          function M.base(value)
+              if type(value) ~= "string" then return nil end
+              if bases[value] then return value end
+              local base = value:match("^(nas%d+)%.35$")
+              if base and bases[base] then return base end
+          end
+          function M.select(value, exists, set)
+              if value == "keep" then return true end
+              local base = M.base(value)
+              if not base or not exists(base) then return false end
+              -- Reuse existing WAN section and firewall membership.
+              -- No shell invocation, module loading or routing changes here.
+              return set("ifname",value) and set("device",value) and set("proto","pppoe") or false
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua <<'LUA'
+          local p = require "luci.model.dx3300.dsl_wan"
+          local fs = require "nixio.fs"
+          local m = Map("network", translate("DSL WAN / PPPoE"),
+              translate("Explicitly select a detected PTM interface and enter your ISP PPPoE credentials. VLAN 35 is available for testing. Save & Apply can interrupt WAN service; use local Ethernet management. The existing WAN and firewall section is reused. PTM initialization and ISP response must be verified separately."))
+          local s = m:section(NamedSection, "wan", "interface", translate("Existing WAN"))
+          s.addremove = false
+          local function exists(base)
+              return fs.access("/sys/class/net/" .. base)
+          end
+          local current = s:option(DummyValue,"_current",translate("Current interface"))
+          function current.cfgvalue(self, section)
+              return m.uci:get("network",section,"ifname") or "-"
+          end
+          local transport = s:option(ListValue, "_transport", translate("DSL transport"))
+          transport:value("keep",translate("Keep current WAN interface"))
+          for _,base in ipairs({"nas9","nas8","nas10"}) do
+              if exists(base) then
+                  transport:value(base,base)
+                  transport:value(base .. ".35",base .. ".35 (VLAN 35)")
+              end
+          end
+          transport.rmempty = false
+          function transport.cfgvalue(self,section) return "keep" end
+          function transport.validate(self,value)
+              if value == "keep" then return value end
+              local base = p.base(value)
+              if base and exists(base) then return value end
+              return nil, translate("Select a detected PTM interface.")
+          end
+          function transport.write(self,section,value)
+              return p.select(value,exists,function(k,v) return m.uci:set("network",section,k,v) end)
+          end
+          local user = s:option(Value,"username",translate("PPPoE username"))
+          user.rmempty = true
+          local pass = s:option(Value,"password",translate("PPPoE password"))
+          pass.password = true
+          pass.rmempty = true
+          return m
+          LUA
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua
+          lua5.1 - <<'LUA'
+          local m=dofile("overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua")
+          local changes={}
+          local function exists(n) return n=="nas9" end
+          local function set(k,v) changes[k]=v; return true end
+          assert(m.select("keep",exists,set) and next(changes)==nil)
+          assert(not m.select("nas10.35",exists,set) and next(changes)==nil)
+          assert(not m.select("nas9.36",exists,set) and next(changes)==nil)
+          assert(not m.select("eth0",exists,set) and next(changes)==nil)
+          assert(m.select("nas9.35",exists,set))
+          assert(changes.ifname=="nas9.35" and changes.device=="nas9.35" and changes.proto=="pppoe")
+          for _,base in ipairs({"nas8","nas9","nas10"}) do
+              assert(m.base(base)==base and m.base(base..".35")==base)
+          end
+          assert(not m.base("nas9.35;bad") and not m.base(nil))
+          print("PASS: explicit PPPoE transport selection, VLAN 35 validation, missing-interface guard, and keep-current behavior")
+          LUA
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p=Path("extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua")
+          s=p.read_text()
+          anchor='    entry({"admin","network","dx3300_dsl"}, call("action_status"), _("DSL / PTM Status"), 97)'
+          assert s.count(anchor)==1
+          p.write_text(s.replace(anchor,anchor+'\n    entry({"admin","network","dx3300_dsl_wan"}, cbi("dx3300_dsl_wan"), _("DSL WAN / PPPoE"), 98)'))
+          PY
+          luac5.1 -p extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua extracted/usr/lib/lua/luci/model/dx3300/dsl_wan.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua extracted/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua
+          printf '%s\n' 'Explicit DSL WAN configuration UI staged. No default WAN change. Native PPPoE and VLAN creation, ISP response, OEM NAT behavior and LuCI Apply require live device validation.' > output/dsl-wan.txt
       - name: Rebuild LZMA rootfs
         run: |
           set -euxo pipefail
@@ -1127,6 +1221,8 @@ jobs:
               "dsl_status_host_tested":True,
               "ptm_init_policy_host_tested":True,
               "ptm_init_enabled_by_default":False,
+              "dsl_wan_selection_host_tested":True,
+              "dsl_pppoe_runtime_verified":False,
               "supported_update_container_and_authentication_verified":False,
               "release_allowed":False
           }
