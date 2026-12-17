@@ -953,6 +953,195 @@ jobs:
           sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua
           sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm extracted/usr/lib/lua/luci/view/dx3300/dsl_status.htm
           printf '%s\n' 'DSL/PTM diagnostics are read-only. No module loading, WAN migration, routing changes or automatic DSL startup implemented.' > output/dsl-status.txt
+      - name: Stage opt-in PTM initialization with host tests
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/etc/config overlay/etc/init.d overlay/usr/libexec
+          cat > overlay/etc/config/dx3300_ptm <<'UCI'
+          config ptm 'settings'
+              option enabled '0'
+          UCI
+          cat > overlay/usr/libexec/dx3300-ptm-init <<'SH'
+          #!/bin/sh
+          # Called explicitly, or by the opt-in service. Never changes WAN or routes.
+          set -eu
+          ptm_loaded() { grep -q '^mt7510ptm ' /proc/modules; }
+          dmt_loaded() { grep -q '^tc3162_dmt ' /proc/modules; }
+          dsl_up() { grep -q '^DSL link status:[[:space:]]*up[[:space:]]*
+        run: |
+          set -euxo pipefail
+          sudo matrix/tools/squashfs-tools/mksquashfs extracted output/dx3300-hybrid-rootfs.squashfs -comp lzma -b 262144 -noappend -processors 2
+          sudo matrix/tools/squashfs-tools/unsquashfs -d roundtrip output/dx3300-hybrid-rootfs.squashfs
+          sudo python3 - <<'PY'
+          import os, stat, hashlib
+          def snapshot(root):
+              entries = {}
+              links = {}
+              def walk(path, rel):
+                  s = os.lstat(path)
+                  kind = stat.S_IFMT(s.st_mode)
+                  attrs = tuple(sorted((k, os.getxattr(path, k, follow_symlinks=False)) for k in os.listxattr(path, follow_symlinks=False)))
+                  value = (kind, stat.S_IMODE(s.st_mode), s.st_uid, s.st_gid, attrs)
+                  if stat.S_ISREG(s.st_mode):
+                      with open(path, "rb") as f:
+                          value += (hashlib.file_digest(f, "sha256").hexdigest(),)
+                  elif stat.S_ISLNK(s.st_mode):
+                      value += (os.readlink(path),)
+                  elif stat.S_ISCHR(s.st_mode) or stat.S_ISBLK(s.st_mode):
+                      value += (os.major(s.st_rdev), os.minor(s.st_rdev))
+                  entries[rel] = value
+                  if not stat.S_ISDIR(s.st_mode) and s.st_nlink > 1:
+                      links.setdefault((s.st_dev, s.st_ino), []).append(rel)
+                  if stat.S_ISDIR(s.st_mode):
+                      for name in sorted(os.listdir(path)):
+                          walk(os.path.join(path, name), os.path.join(rel, name))
+              walk(root, ".")
+              return entries, sorted(tuple(sorted(v)) for v in links.values() if len(v)>1)
+          a, al = snapshot("extracted")
+          b, bl = snapshot("roundtrip")
+          differences = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+          if differences or al != bl:
+              raise SystemExit(f"Roundtrip mismatch: {differences[:30]}; hardlinks match={al == bl}")
+          print(f"PASS: {len(a)} paths verified including device numbers, permissions, ownership, xattrs, hardlinks and file hashes")
+          PY
+          python3 - <<'PY'
+          import pathlib, struct
+          p=pathlib.Path("output/dx3300-hybrid-rootfs.squashfs")
+          b=p.read_bytes()
+          assert b[:4]==b"hsqs"
+          assert struct.unpack_from("<H",b,20)[0]==2
+          assert struct.unpack_from("<I",b,12)[0]==262144
+          assert struct.unpack_from("<HH",b,28)==(4,0)
+          assert p.stat().st_size <= 22806532
+          print("PASS: SquashFS 4.0 LZMA, 256 KiB blocks, fits observed OEM rootfs size")
+          PY
+          printf '%s\n' 'STANDALONE ROOTFS ONLY. Legacy mesh boot conflict addressed; independent DHCP declarations inactive. No overlay installation. OEM kernel preserved. No authenticated firmware BIN. Live routing, firewall, reconnect and hardware checks remain required.' > output/README.txt
+          sha256sum output/*.squashfs output/*.lzma > output/sha256sums
+      - name: Verify standalone payload components
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import pathlib, hashlib, struct, json
+          p=pathlib.Path("output")
+          kernel=(p/"reference-kernel.lzma").read_bytes()
+          root=(p/"dx3300-hybrid-rootfs.squashfs").read_bytes()
+          assert hashlib.sha256(kernel).hexdigest()=="756817fac995ab51c05b424c734f9e539af92ef8ff0630ac4769086e57f1e38f"
+          assert root[:4]==b"hsqs" and struct.unpack_from("<H",root,20)[0]==2
+          assert len(kernel)+len(root)+372<=41943040
+          report={"kernel_preserved":True,"rootfs_lzma":True,"kernel_bytes":len(kernel),"rootfs_bytes":len(root),"rootfs_sha256":hashlib.sha256(root).hexdigest(),"flashable":False,"authentication_validated":False,"reason":"Supported device update signing and container generation not established; no flashable image emitted."}
+          (p/"release-readiness.json").write_text(json.dumps(report,indent=2)+"\n")
+          print("PASS: standalone kernel and rootfs verified; authenticated BIN remains blocked")
+          PY
+      - name: Record hybrid release gates
+        run: |
+          set -euxo pipefail
+          sha256sum -c output/sha256sums
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          p=Path("output")
+          checks=json.loads((p/"release-readiness.json").read_text())
+          assert checks["kernel_preserved"] and checks["rootfs_lzma"]
+          assert checks["flashable"] is False and checks["authentication_validated"] is False
+          gates={
+              "architecture":"Matrix V17 hybrid; retained OEM kernel and rebuilt LZMA rootfs",
+              "reference_commit":"d4e41e2941f1981d6950e27664103b6353b82d51",
+              "host_build_verified":True,
+              "overlay_install_required":False,
+              "hardware_radio_and_boot_verified":False,
+              "dhcp_nat_activation_verified":False,
+              "auto_reconnect_policy_host_tested":True,
+              "auto_reconnect_implemented":False,
+              "matrix_backhaul_ui_encoding_host_tested":True,
+              "dsl_nas9_initialization_verified":False,
+              "dsl_status_host_tested":True,
+              "ptm_init_policy_host_tested":True,
+              "ptm_init_enabled_by_default":False,
+              "supported_update_container_and_authentication_verified":False,
+              "release_allowed":False
+          }
+          (p/"hybrid-release-gates.json").write_text(json.dumps(gates,indent=2)+"\n")
+          print("PASS: hybrid component build validated; flashable release gated")
+          PY
+      - name: Save build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7
+ /proc/tc3162/adsl_stats; }
+          ptm_interface_exists() { [ -d /sys/class/net/nas8 ] || [ -d /sys/class/net/nas9 ]; }
+          load_ptm() {
+              [ "$(uname -r)" = "3.18.21" ] || return 1
+              [ -f /lib/modules/3.18.21/mt7510ptm.ko ] || return 1
+              insmod /lib/modules/3.18.21/mt7510ptm.ko
+          }
+          ptm_init() {
+              if ptm_loaded; then
+                  ptm_interface_exists || return 1
+                  return 0
+              fi
+              dmt_loaded && dsl_up || return 2
+              ptm_interface_exists && return 1
+              load_ptm || return 1
+              ptm_loaded && ptm_interface_exists || return 1
+          }
+          SH
+          cat > overlay/etc/init.d/dx3300_ptm <<'SH'
+          #!/bin/sh /etc/rc.common
+          START=98
+          start() {
+              [ "$(uci -q get dx3300_ptm.settings.enabled)" = "1" ] || return 0
+              . /usr/libexec/dx3300-ptm-init
+              local n=0 rc=0
+              while [ "$n" -lt 12 ]; do
+                  rc=0
+                  ptm_init || rc=$?
+                  case "$rc" in
+                      0) logger -t dx3300-ptm "PTM initialized; WAN configuration unchanged"; return 0 ;;
+                      2) n=$((n+1)); sleep 5 ;;
+                      *) logger -t dx3300-ptm "PTM initialization failed; WAN configuration unchanged"; return 1 ;;
+                  esac
+              done
+              logger -t dx3300-ptm "DSL not ready; PTM initialization deferred"
+              return 1
+          }
+          stop() { :; }
+          SH
+          sh -n overlay/usr/libexec/dx3300-ptm-init
+          sh -n overlay/etc/init.d/dx3300_ptm
+          sh -eu <<'SH'
+          . overlay/usr/libexec/dx3300-ptm-init
+          dmt=0; dsl=0; loaded=0; iface=0; calls=0
+          ptm_loaded() { [ "$loaded" = 1 ]; }
+          dmt_loaded() { [ "$dmt" = 1 ]; }
+          dsl_up() { [ "$dsl" = 1 ]; }
+          ptm_interface_exists() { [ "$iface" = 1 ]; }
+          load_ptm() { calls=$((calls+1)); loaded=1; iface=1; }
+          rc=0; ptm_init || rc=$?
+          [ "$rc" = 2 ] && [ "$calls" = 0 ]
+          dmt=1; rc=0; ptm_init || rc=$?
+          [ "$rc" = 2 ] && [ "$calls" = 0 ]
+          dsl=1; ptm_init
+          [ "$calls" = 1 ]
+          ptm_init
+          [ "$calls" = 1 ]
+          iface=0; rc=0; ptm_init || rc=$?
+          [ "$rc" = 1 ] && [ "$calls" = 1 ]
+          loaded=0; iface=1; rc=0; ptm_init || rc=$?
+          [ "$rc" = 1 ] && [ "$calls" = 1 ]
+          iface=0; load_ptm() { calls=$((calls+1)); return 1; }
+          rc=0; ptm_init || rc=$?
+          [ "$rc" = 1 ] && [ "$calls" = 2 ]
+          echo "PASS: opt-in PTM initialization guard, DSL readiness, idempotence and failure handling; mock only"
+          SH
+          sudo install -D -o root -g root -m 0644 overlay/etc/config/dx3300_ptm extracted/etc/config/dx3300_ptm
+          sudo install -D -o root -g root -m 0755 overlay/etc/init.d/dx3300_ptm extracted/etc/init.d/dx3300_ptm
+          sudo install -D -o root -g root -m 0644 overlay/usr/libexec/dx3300-ptm-init extracted/usr/libexec/dx3300-ptm-init
+          test ! -e extracted/etc/rc.d/S98dx3300_ptm
+          printf '%s\n' 'Optional PTM initialization staged; disabled by default with no boot link. Existing WAN, NAT, and DSL settings untouched. Device validation required.' > output/ptm-init.txt
       - name: Rebuild LZMA rootfs
         run: |
           set -euxo pipefail
