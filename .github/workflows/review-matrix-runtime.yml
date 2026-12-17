@@ -1,0 +1,94 @@
+name: Matrix V17 - runtime integration review
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/review-matrix-runtime.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Retrieve verified Matrix reference filesystem
+        uses: actions/download-artifact@v4
+        with:
+          name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
+          run-id: 50050608035
+          github-token: ${{ github.token }}
+          path: reference
+      - name: Checkout pinned Matrix host tools
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Build filesystem listing utility
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+      - name: Inspect reference service and configuration integration
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          (cd reference && sha256sum -c <(sed 's|output/||g' sha256sums))
+          sudo matrix/tools/squashfs-tools/unsquashfs -d rootfs reference/reference-rootfs.squashfs
+          sudo python3 - <<'PY'
+          import pathlib, re, json, os, collections
+          root=pathlib.Path("rootfs")
+          report=pathlib.Path("report")
+          topics={
+              "wifi":r"\b(zywifid|wlanphxcmd|iwpriv|apcli0|apclii0|ra0|rai0|wpad|hostapd|wpa_supplicant|wifi)\b",
+              "dsl":r"\b(pppd|pppoe|nas10|ptm|vdslmgr|adslphxcmd|vlanautohunt|qdmamgr|netifd)\b",
+              "led":r"\b(zyinetled|ledctrl|ledmgr|gpio|leds)\b",
+              "ethernet":r"\b(switchmgr|portbindcmd|br-lan|swconfig)\b",
+              "integration":r"\b(chroot|zyxel_root|uci|procd|ubus|br-mesh)\b"
+          }
+          patterns={k:re.compile(v,re.I) for k,v in topics.items()}
+          service_map={}
+          refs=[]
+          for base,dirs,files in os.walk(root,followlinks=False):
+              for filename in files:
+                  p=pathlib.Path(base)/filename
+                  rel=p.relative_to(root).as_posix()
+                  if p.is_symlink():
+                      if "/rc.d/" in "/"+rel:
+                          service_map[rel]=os.readlink(p)
+                      continue
+                  if not p.is_file() or p.stat().st_size>512*1024: continue
+                  if not ("/etc/init.d/" in "/"+rel or "/etc/hotplug.d/" in "/"+rel or "/lib/wifi/" in "/"+rel or "/lib/netifd/" in "/"+rel or "/luci/model/cbi/" in "/"+rel or rel.endswith((".sh","/etc/config/network","/etc/config/wireless","/etc/config/system"))): continue
+                  raw=p.read_bytes()
+                  if b"\x00" in raw: continue
+                  lines=raw.decode("utf-8","replace").splitlines()
+                  found={}
+                  for topic,pat in patterns.items():
+                      matches=[]
+                      for i,line in enumerate(lines,1):
+                          hits=sorted(set(x.group(0) for x in pat.finditer(line)))
+                          if hits: matches.append({"line":i,"symbols":hits})
+                      if matches: found[topic]=matches[:150]
+                  if found: refs.append({"path":rel,"topics":found})
+          counts={k:sum(k in item["topics"] for item in refs) for k in topics}
+          summary={"scanned_relevant_files":len(refs),"topic_counts":counts,"boot_symlinks":len(service_map),"method":"read-only static service and script reference analysis; no commands from firmware executed"}
+          (report/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          (report/"services.json").write_text(json.dumps(service_map,indent=2)+"\n")
+          (report/"references.json").write_text(json.dumps(refs,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          for topic in topics:
+              relevant=[{"path":r["path"],"symbols":sorted({s for hit in r["topics"][topic] for s in hit["symbols"]})} for r in refs if topic in r["topics"]]
+              print(topic,json.dumps(relevant[:60]))
+          PY
+      - name: Store runtime integration review
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATRIX-V17-RUNTIME-REVIEW
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
