@@ -1,0 +1,85 @@
+name: Matrix V17 - targeted configuration diagnosis
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/diagnose-matrix-config.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Retrieve verified Matrix reference filesystem
+        uses: actions/download-artifact@v4
+        with:
+          name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
+          run-id: 50050608035
+          github-token: ${{ github.token }}
+          path: reference
+      - name: Checkout pinned Matrix host tools
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Build filesystem listing utility
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+      - name: Trace actual LuCI settings and service startup code
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          (cd reference && sha256sum -c <(sed 's|output/||g' sha256sums))
+          sudo matrix/tools/squashfs-tools/unsquashfs -d rootfs reference/reference-rootfs.squashfs
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import re,json,stat
+          root=Path("rootfs")
+          targets={
+              "wifi_ui":["usr/lib/lua/luci/model/cbi/zyxel_wifi_unified.lua","usr/lib/lua/luci/model/cbi/zyxel_wifi_2g.lua","usr/lib/lua/luci/model/cbi/zyxel_wifi_5g.lua"],
+              "wifi_runtime":["etc/init.d/zyxel_wifi","lib/netifd/wireless/ralink.sh","os/bin/zywifid_run.sh"],
+              "extender":["usr/lib/lua/luci/model/cbi/mesh_backhaul.lua","usr/bin/wifi-backhaul.sh","etc/init.d/zyxel_lan"],
+              "dsl":["etc/config/network","lib/netifd/proto/ppp.sh","os/etc/init.d/rcS"],
+              "led":["usr/lib/lua/luci/model/cbi/zyxel_leds.lua","os/etc/init.d/zyinetled_module_install.sh","usr/bin/t_watch.sh","etc/init.d/led"]
+          }
+          signal=re.compile(r"(?i)\b(Map|NamedSection|TypedSection|ListValue|Flag|write|validate|on_after_commit|on_after_apply|commit|reload|restart|start|stop|uci|iwpriv|zywifid|apcli0|apclii0|br-mesh|nas10|pppoe|pppd|ptm|ifup|ifdown|zyinetled|leds|gpio|trigger|chroot|disabled|enabled|ssid|channel|bandwidth|htmode)\b")
+          private=re.compile(r"(?i)pass(word|phrase|wd)?|secret|token|credential|psk|private.?key|serial|macaddr|username|auth|signature|signing|certificate|upgrade|telnet|dropbear")
+          output={}
+          for area,paths in targets.items():
+              entries=[]
+              for rel in paths:
+                  p=root/rel
+                  if p.is_symlink() or not p.is_file() or p.stat().st_size>512*1024:
+                      entries.append({"path":rel,"available":False})
+                      continue
+                  lines=p.read_text(errors="replace").splitlines()
+                  selected=[]
+                  for i,line in enumerate(lines,1):
+                      if signal.search(line) and not private.search(line):
+                          selected.append({"line":i,"text":line[:240]})
+                  entries.append({"path":rel,"available":True,"line_count":len(lines),"matched_lines":len(selected),"evidence":selected[:100]})
+              output[area]=entries
+          Path("report/configuration-diagnosis.json").write_text(json.dumps(output,indent=2)+"\n")
+          for area,entries in output.items():
+              print("AREA",area)
+              for e in entries:
+                  print("FILE",e["path"],"available",e["available"],"matches",e.get("matched_lines",0))
+                  for line in e.get("evidence",[])[:35]:
+                      print(f'{line["line"]}: {line["text"]}')
+          PY
+      - name: Save targeted source evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATRIX-V17-CONFIG-DIAGNOSIS
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
