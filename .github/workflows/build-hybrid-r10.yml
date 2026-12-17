@@ -1,0 +1,2011 @@
+name: DX3300 R10 - Wi-Fi and DSL corrections (component build)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-hybrid-r10.yml'
+permissions:
+  contents: read
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Matrix V17 reference
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev squashfs-tools lua5.1
+      - name: Build Matrix LZMA host tools from source
+        run: |
+          set -euxo pipefail
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+          ./mksquashfs -version
+      - name: Inspect reference and extract original root filesystem
+        run: |
+          set -euxo pipefail
+          mkdir -p output
+          python3 - <<'PY'
+          import struct, pathlib, hashlib
+          p = pathlib.Path("matrix/openwrt-15.5-zyxel-matrix-v-17-squashfs-sysupgrade.bin")
+          b = p.read_bytes()
+          assert len(b) == 25423540 and b[:4] == b"2RDH"
+          assert hashlib.sha256(b).hexdigest() == "3ba78d89253863cc59d6d2f0f16c8abde0f987bbe3038456a32737dcd82932bf"
+          hdr, total = struct.unpack_from(">II", b, 4)
+          kernel_len, root_len = struct.unpack_from(">II", b, 80)
+          off = hdr + kernel_len
+          assert hdr == 372 and off == 3927728 and b[off:off+4] == b"hsqs"
+          assert struct.unpack_from("<H", b, off+20)[0] == 2
+          used = struct.unpack_from("<Q", b, off+40)[0]
+          assert 96 <= used <= len(b)-off
+          pathlib.Path("output/reference-rootfs.squashfs").write_bytes(b[off:off+used])
+          pathlib.Path("output/reference-kernel.lzma").write_bytes(b[hdr:off])
+          pathlib.Path("output/reference-info.txt").write_text(f"Reference SHA256: {hashlib.sha256(b).hexdigest()}\nRootFS compression ID: 2 (LZMA)\nRootFS offset: {off}\nRootFS bytes used: {used}\n")
+          PY
+          sudo matrix/tools/squashfs-tools/unsquashfs -d extracted output/reference-rootfs.squashfs
+      - name: Add authenticated LuCI extender status page
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_extender.lua <<'LUA'
+          module("luci.controller.dx3300_extender", package.seeall)
+          function index()
+              entry({"admin", "network", "dx3300_extender"}, call("action_status"), _("Extender Status"), 91)
+          end
+          function action_status()
+              local fs = require "nixio.fs"
+              local rows = {}
+              local interfaces = {
+                  {"apcli0", "Client interface"},
+                  {"apclii0", "Client interface"},
+                  {"ra0", "Access point interface"},
+                  {"rai0", "Access point interface"},
+                  {"rai5", "Access point interface"}
+              }
+              for _, iface in ipairs(interfaces) do
+                  local base = "/sys/class/net/" .. iface[1] .. "/"
+                  local state = fs.readfile(base .. "operstate")
+                  state = state and state:match("^%s*(%a+)%s*$") or nil
+                  if state ~= "up" and state ~= "down" and state ~= "dormant" and state ~= "unknown" and state ~= "lowerlayerdown" then
+                      state = "unavailable"
+                  end
+                  local carrier = fs.readfile(base .. "carrier")
+                  carrier = carrier and carrier:match("^%s*([01])%s*$") or nil
+                  rows[#rows + 1] = {name=iface[1], role=iface[2], state=state, carrier=carrier or "unknown"}
+              end
+              require("luci.template").render("dx3300/extender_status", {rows=rows})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/extender_status.htm <<'HTM'
+          <%+header%>
+          <h2><%:Extender Status%></h2>
+          <p><%:Read-only interface status. Interface up does not prove Internet connectivity or association. Radio band mapping requires device verification.%></p>
+          <table class="cbi-section-table">
+            <tr class="cbi-section-table-titles"><th><%:Interface%></th><th><%:Role%></th><th><%:State%></th><th><%:Carrier%></th></tr>
+            <% for _, row in ipairs(rows) do %>
+            <tr><td><%=row.name%></td><td><%=row.role%></td><td><%=row.state%></td><td><%=row.carrier%></td></tr>
+            <% end %>
+          </table>
+          <%+footer%>
+          HTM
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_extender.lua
+          lua5.1 - <<'LUA'
+          local rendered, registered
+          function entry(path, target, title, order)
+              assert(path[1] == "admin" and path[2] == "network")
+              registered = true
+          end
+          function call(name) return name end
+          function _(s) return s end
+          package.loaded["nixio.fs"] = {readfile=function(path)
+              if path == "/sys/class/net/apcli0/operstate" then return "up\n" end
+              if path == "/sys/class/net/apcli0/carrier" then return "1\n" end
+              return nil
+          end}
+          package.loaded["luci.template"] = {render=function(name, data)
+              assert(name == "dx3300/extender_status")
+              assert(#data.rows == 5)
+              assert(data.rows[1].state == "up" and data.rows[1].carrier == "1")
+              assert(data.rows[2].state == "unavailable")
+              rendered = true
+          end}
+          dofile("overlay/usr/lib/lua/luci/controller/dx3300_extender.lua")
+          luci.controller.dx3300_extender.index()
+          luci.controller.dx3300_extender.action_status()
+          assert(registered and rendered)
+          print("PASS: authenticated menu path and mocked interface status")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_extender.lua extracted/usr/lib/lua/luci/controller/dx3300_extender.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/extender_status.htm extracted/usr/lib/lua/luci/view/dx3300/extender_status.htm
+      - name: Add dual-band extender configuration profile
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/etc/config overlay/usr/lib/lua/luci/model/cbi overlay/usr/lib/lua/luci/model/dx3300
+          cat > overlay/etc/config/dx3300_extender <<'UCI'
+          config extender 'uplink'
+              option band '2g'
+              option ssid ''
+              option bssid ''
+              option channel ''
+          UCI
+          cat > overlay/usr/lib/lua/luci/model/dx3300/profile.lua <<'LUA'
+          local M = {}
+          function M.band(v)
+              if v == "2g" or v == "5g" then return v end
+          end
+          function M.ssid(v)
+              if type(v) == "string" and #v >= 1 and #v <= 32 and not v:find("[%z\1-\31\127]") then return v end
+          end
+          function M.bssid(v)
+              if v == "" or v == nil then return "" end
+              if type(v) == "string" and v:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") then
+                  local first = tonumber(v:sub(1,2), 16)
+                  if first % 2 == 0 and v ~= "00:00:00:00:00:00" then return v:lower() end
+              end
+          end
+          function M.channel(v, band)
+              if v == "" or v == nil then return "" end
+              if type(v) ~= "string" or not v:match("^%d+$") then return nil end
+              local c = tonumber(v)
+              if band == "2g" and c >= 1 and c <= 13 then return tostring(c) end
+              local allowed = {[36]=true,[40]=true,[44]=true,[48]=true,[52]=true,[56]=true,[60]=true,[64]=true,[100]=true,[104]=true,[108]=true,[112]=true,[116]=true,[120]=true,[124]=true,[128]=true,[132]=true,[136]=true,[140]=true,[144]=true,[149]=true,[153]=true,[157]=true,[161]=true,[165]=true}
+              if band == "5g" and allowed[c] then return tostring(c) end
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua <<'LUA'
+          local p = require "luci.model.dx3300.profile"
+          local m = Map("dx3300_extender", translate("Extender Profile"),
+              translate("Save a planned uplink profile only. Does not connect, change routing, or activate radios. Country and driver support must be checked before activation."))
+          local s = m:section(NamedSection, "uplink", "extender", translate("Uplink"))
+          s.addremove = false
+          local band = s:option(ListValue, "band", translate("Uplink band"))
+          band:value("2g", "2.4 GHz")
+          band:value("5g", "5 GHz")
+          band.rmempty = false
+          function band.validate(self, v) return p.band(v) or nil, translate("Invalid band") end
+          local ssid = s:option(Value, "ssid", translate("Parent network SSID"))
+          ssid.rmempty = false
+          function ssid.validate(self, v) return p.ssid(v) or nil, translate("SSID must contain 1-32 bytes without control characters") end
+          local bssid = s:option(Value, "bssid", translate("Parent BSSID (optional)"))
+          function bssid.validate(self, v) return p.bssid(v), translate("Invalid unicast BSSID") end
+          local channel = s:option(Value, "channel", translate("Channel (optional)"))
+          function channel.validate(self, v, section)
+              local b = band:formvalue(section) or band:cfgvalue(section)
+              return p.channel(v, b), translate("Invalid channel for selected band")
+          end
+          return m
+          LUA
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p = Path("extracted/usr/lib/lua/luci/controller/dx3300_extender.lua")
+          s = p.read_text()
+          anchor = '    entry({"admin", "network", "dx3300_extender"}, call("action_status"), _("Extender Status"), 91)'
+          assert s.count(anchor) == 1
+          p.write_text(s.replace(anchor, anchor + '\n    entry({"admin", "network", "dx3300_extender_profile"}, cbi("dx3300_extender_profile"), _("Extender Profile"), 92)'))
+          PY
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/profile.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua
+          luac5.1 -p extracted/usr/lib/lua/luci/controller/dx3300_extender.lua
+          lua5.1 - <<'LUA'
+          local p = dofile("overlay/usr/lib/lua/luci/model/dx3300/profile.lua")
+          assert(p.band("2g") and p.band("5g") and not p.band("other"))
+          assert(p.ssid("My Wi-Fi") and p.ssid(string.rep("a",32)))
+          assert(not p.ssid("") and not p.ssid(string.rep("a",33)) and not p.ssid("bad\nname"))
+          assert(p.bssid("02:11:22:AA:BB:CC") == "02:11:22:aa:bb:cc")
+          assert(not p.bssid("01:11:22:33:44:55") and not p.bssid("00:00:00:00:00:00"))
+          assert(p.channel("6","2g") == "6" and p.channel("36","5g") == "36")
+          assert(not p.channel("36","2g") and not p.channel("6","5g"))
+          assert(p.channel("","5g") == "" and not p.channel("999","5g"))
+          print("PASS: dual-band extender profile validation")
+          LUA
+          sudo install -D -o root -g root -m 0600 overlay/etc/config/dx3300_extender extracted/etc/config/dx3300_extender
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/profile.lua extracted/usr/lib/lua/luci/model/dx3300/profile.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua extracted/usr/lib/lua/luci/model/cbi/dx3300_extender_profile.lua
+      - name: Add authenticated Wi-Fi survey and selection
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/survey.lua <<'LUA'
+          local p = require "luci.model.dx3300.profile"
+          local M = {}
+          function M.parse(raw, band)
+              local rows, seen = {}, {}
+              if not p.band(band) then return rows end
+              for line in (raw or ""):gmatch("[^\r\n]+") do
+                  local channel, ssid, mac, tail = line:match("^%s*%d+%s+(%d+)%s+(.-)%s+(%x%x:%x%x:%x%x:%x%x:%x%x:%x%x)%s+(.*)$")
+                  if channel then
+                      ssid = ssid:match("^%s*(.-)%s*$")
+                      channel, ssid, mac = p.channel(channel,band), p.ssid(ssid), p.bssid(mac)
+                      if channel and ssid and mac and not seen[mac] and #rows < 128 then
+                          seen[mac] = true
+                          rows[#rows+1] = {channel=channel, ssid=ssid, bssid=mac, details=tail:sub(1,120)}
+                      end
+                  end
+              end
+              return rows
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_survey.lua <<'LUA'
+          module("luci.controller.dx3300_survey", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_survey"}, call("action_survey"), _("Extender Wi-Fi Survey"), 93)
+          end
+          function action_survey()
+              local http = require "luci.http"
+              local dsp = require "luci.dispatcher"
+              local fs = require "nixio.fs"
+              local sys = require "luci.sys"
+              local p = require "luci.model.dx3300.profile"
+              local survey = require "luci.model.dx3300.survey"
+              local uci = require("luci.model.uci").cursor()
+              local band = p.band(http.formvalue("band")) or "2g"
+              local rows, message = {}, ""
+              local action = http.formvalue("action")
+              if http.getenv("REQUEST_METHOD") == "POST" and dsp.context.authsession and dsp.context.urltoken and dsp.context.urltoken.stok then
+                  if action == "scan" then
+                      -- Fixed interface names only. 5 GHz mapping follows the reference wireless config.
+                      local iface = band == "2g" and "ra0" or "rai0"
+                      if not fs.access("/sys/class/net/" .. iface) then
+                          message = "Radio interface unavailable. Verify device mapping."
+                      elseif sys.call("chroot /tmp/zyxel_root /usr/sbin/iwpriv " .. iface .. " set SiteSurvey=1 >/dev/null 2>&1") ~= 0 then
+                          message = "Radio rejected survey request."
+                      else
+                          sys.call("sleep 4")
+                          rows = survey.parse(sys.exec("chroot /tmp/zyxel_root /usr/sbin/iwpriv " .. iface .. " get_site_survey 2>/dev/null"), band)
+                          message = #rows == 0 and "No compatible survey entries returned." or "Select a network to save its profile."
+                      end
+                  elseif action == "select" then
+                      local ssid = p.ssid(http.formvalue("ssid"))
+                      local bssid = p.bssid(http.formvalue("bssid"))
+                      local channel = p.channel(http.formvalue("channel"), band)
+                      if ssid and bssid and bssid ~= "" and channel and channel ~= "" then
+                          local ok = uci:set("dx3300_extender","uplink","band",band)
+                          ok = uci:set("dx3300_extender","uplink","ssid",ssid) and ok
+                          ok = uci:set("dx3300_extender","uplink","bssid",bssid) and ok
+                          ok = uci:set("dx3300_extender","uplink","channel",channel) and ok
+                          if ok and uci:commit("dx3300_extender") then
+                              message = "Profile saved. No connection or routing changes made."
+                          else
+                              uci:revert("dx3300_extender")
+                              message = "Could not save profile."
+                          end
+                      else
+                          message = "Invalid network profile."
+                      end
+                  end
+              end
+              require("luci.template").render("dx3300/survey", {rows=rows,band=band,message=message,url=dsp.build_url("admin","network","dx3300_survey")})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/survey.htm <<'HTM'
+          <%+header%>
+          <% local esc = require("luci.util").pcdata %>
+          <h2><%:Extender Wi-Fi Survey%></h2>
+          <p><%:Scanning can briefly affect wireless service. Radio mapping must be verified on hardware. Selecting a network only saves a profile.%></p>
+          <form method="post" action="<%=esc(url)%>">
+            <input type="hidden" name="action" value="scan" />
+            <select name="band">
+              <option value="2g"<% if band == "2g" then %> selected="selected"<% end %>>2.4 GHz</option>
+              <option value="5g"<% if band == "5g" then %> selected="selected"<% end %>>5 GHz</option>
+            </select>
+            <input type="submit" class="cbi-button cbi-button-action" value="<%:Scan%>" />
+          </form>
+          <p><%=esc(message)%></p>
+          <table class="cbi-section-table">
+          <tr><th>SSID</th><th>BSSID</th><th><%:Channel%></th><th><%:Driver details%></th><th></th></tr>
+          <% for _,r in ipairs(rows) do %>
+          <tr><td><%=esc(r.ssid)%></td><td><%=esc(r.bssid)%></td><td><%=esc(r.channel)%></td><td><%=esc(r.details)%></td><td>
+          <form method="post" action="<%=esc(url)%>">
+            <input type="hidden" name="action" value="select" />
+            <input type="hidden" name="band" value="<%=esc(band)%>" />
+            <input type="hidden" name="ssid" value="<%=esc(r.ssid)%>" />
+            <input type="hidden" name="bssid" value="<%=esc(r.bssid)%>" />
+            <input type="hidden" name="channel" value="<%=esc(r.channel)%>" />
+            <input type="submit" class="cbi-button cbi-button-apply" value="<%:Select%>" />
+          </form></td></tr>
+          <% end %>
+          </table>
+          <%+footer%>
+          HTM
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/survey.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_survey.lua
+          lua5.1 - <<'LUA'
+          package.loaded["luci.model.dx3300.profile"] = dofile("overlay/usr/lib/lua/luci/model/dx3300/profile.lua")
+          local survey = dofile("overlay/usr/lib/lua/luci/model/dx3300/survey.lua")
+          local raw = "No Ch SSID BSSID Security RSSI\n1 6 My Network 02:11:22:33:44:55 WPA2 -45\n2 36 Five GHz 02:11:22:33:44:66 WPA2 -62\n3 6 My Network 02:11:22:33:44:55 WPA2 -45\n"
+          local a, b = survey.parse(raw,"2g"),survey.parse(raw,"5g")
+          assert(#a == 1 and a[1].ssid == "My Network" and a[1].channel == "6")
+          assert(#b == 1 and b[1].ssid == "Five GHz" and b[1].channel == "36")
+          assert(#survey.parse("garbage","2g") == 0)
+          assert(#survey.parse(raw,"invalid") == 0)
+          print("PASS: survey parser band filtering and duplicate handling")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/survey.lua extracted/usr/lib/lua/luci/model/dx3300/survey.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_survey.lua extracted/usr/lib/lua/luci/controller/dx3300_survey.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/survey.htm extracted/usr/lib/lua/luci/view/dx3300/survey.htm
+      - name: Add explicit WPA2 client association
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/association.lua <<'LUA'
+          local p = require "luci.model.dx3300.profile"
+          local M = {}
+          local ifaces = {["2g"]="apcli0",["5g"]="apclii0"}
+          function M.password(v)
+              if type(v) == "string" and #v >= 8 and #v <= 63 and not v:find("[^ -~]") then return v end
+          end
+          function M.quote(v)
+              return "'" .. v:gsub("'", "'\\''") .. "'"
+          end
+          function M.connect(profile, password, ops)
+              local iface = ifaces[profile.band]
+              local ssid, bssid = p.ssid(profile.ssid), p.bssid(profile.bssid)
+              if not iface or not ssid or bssid == nil or not M.password(password) then
+                  return false, "Invalid profile or WPA2 passphrase."
+              end
+              if not ops.available(iface) then return false, "Client interface unavailable." end
+              if not ops.ready(iface) then return false, "Existing backhaul or active client detected; disconnect it first." end
+              local function set(k,v) return ops.set(iface,k,v) end
+              local steps = {
+                  {"ApCliEnable","0"}, {"ApCliAuthMode","WPA2PSK"},
+                  {"ApCliEncrypType","AES"}, {"ApCliSsid",ssid}
+              }
+              if bssid ~= "" then steps[#steps+1]={"ApCliBssid",bssid}
+              else steps[#steps+1]={"ApCliBssid","00:00:00:00:00:00"} end
+              steps[#steps+1]={"ApCliWPAPSK",password}
+              steps[#steps+1]={"ApCliEnable","1"}
+              if not ops.up(iface) then return false, "Could not bring client interface up." end
+              for _,s in ipairs(steps) do
+                  if not set(s[1],s[2]) then
+                      set("ApCliEnable","0")
+                      ops.down(iface)
+                      return false, "Driver rejected a setting; client disabled."
+                  end
+              end
+              return true, "Driver accepted association request. Verify link separately; DHCP and routing are not configured."
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_association.lua <<'LUA'
+          module("luci.controller.dx3300_association", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_association"}, call("action_connect"), _("Extender Connect"), 94)
+          end
+          function action_connect()
+              local http = require "luci.http"
+              local dsp = require "luci.dispatcher"
+              local fs = require "nixio.fs"
+              local sys = require "luci.sys"
+              local model = require "luci.model.dx3300.association"
+              local uci = require("luci.model.uci").cursor()
+              local profile = {band=uci:get("dx3300_extender","uplink","band"),ssid=uci:get("dx3300_extender","uplink","ssid"),bssid=uci:get("dx3300_extender","uplink","bssid")}
+              local message = ""
+              local prefix = "chroot /tmp/zyxel_root /usr/sbin/iwpriv "
+              local function run(s) return sys.call(s .. " >/dev/null 2>&1") == 0 end
+              local ops = {
+                  available=function(iface) return fs.access("/sys/class/net/" .. iface) and fs.access("/tmp/zyxel_root/usr/sbin/iwpriv") end,
+                  ready=function(iface)
+                      if uci:get("wireless","mesh","enabled") == "1" or fs.access("/sys/class/net/br-mesh") then return false end
+                      local flags = fs.readfile("/sys/class/net/"..iface.."/flags")
+                      local n = flags and tonumber(flags:match("^%s*(0x%x+)"))
+                      return n and n % 2 == 0
+                  end,
+                  up=function(iface) return run("ifconfig " .. iface .. " up") end,
+                  down=function(iface) return run("ifconfig " .. iface .. " down") end,
+                  set=function(iface,key,value) return run(prefix .. iface .. " set " .. model.quote(key.."="..value)) end
+              }
+              if http.getenv("REQUEST_METHOD") == "POST" and dsp.context.authsession and dsp.context.urltoken and dsp.context.urltoken.stok and http.formvalue("confirm") == "1" then
+                  local _, result = model.connect(profile,http.formvalue("password"),ops)
+                  message = result
+              end
+              require("luci.template").render("dx3300/association",{profile=profile,message=message,url=dsp.build_url("admin","network","dx3300_association")})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/association.htm <<'HTM'
+          <%+header%>
+          <% local esc = require("luci.util").pcdata %>
+          <h2><%:Extender Connect%></h2>
+          <p><%:Experimental WPA2-Personal client association. No DHCP, NAT or automatic connection. Radio mapping is provisional. Use wired administration during testing.%></p>
+          <p>SSID: <%=esc(profile.ssid or "")%> | Band: <%=esc(profile.band or "")%></p>
+          <form method="post" action="<%=esc(url)%>">
+            <label><%:WPA2 passphrase%> <input type="password" name="password" autocomplete="off" minlength="8" maxlength="63" required="required" /></label>
+            <p><%:Passphrase is not saved by this page; the local vendor driver receives it during association.%></p>
+            <label><input type="checkbox" name="confirm" value="1" required="required" /> <%:Connect to my authorized Wi-Fi network%></label>
+            <input type="submit" class="cbi-button cbi-button-apply" value="<%:Request connection%>" />
+          </form>
+          <p><%=esc(message)%></p>
+          <%+footer%>
+          HTM
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/association.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_association.lua
+          lua5.1 - <<'LUA'
+          package.loaded["luci.model.dx3300.profile"] = dofile("overlay/usr/lib/lua/luci/model/dx3300/profile.lua")
+          local a=dofile("overlay/usr/lib/lua/luci/model/dx3300/association.lua")
+          local calls, down = {}, false
+          local ops={available=function() return true end,ready=function() return true end,up=function() return true end,down=function() down=true;return true end,set=function(i,k,v) calls[#calls+1]={i,k,v};return true end}
+          assert(a.connect({band="2g",ssid="Home",bssid=""},"example123",ops))
+          assert(#calls==7 and calls[1][1]=="apcli0" and calls[7][3]=="1")
+          calls={}
+          assert(a.connect({band="5g",ssid="Home",bssid="02:11:22:33:44:55"},"example123",ops))
+          assert(calls[1][1]=="apclii0" and calls[5][3]=="02:11:22:33:44:55")
+          assert(not a.connect({band="5g",ssid="Home",bssid=""},"short",ops))
+          ops.ready=function() return false end
+          assert(not a.connect({band="2g",ssid="Home",bssid=""},"example123",ops))
+          ops.ready=function() return true end
+          ops.set=function(i,k,v) return k~="ApCliSsid" end
+          assert(not a.connect({band="2g",ssid="Home",bssid=""},"example123",ops) and down)
+          assert(a.quote("a'b")=="'a'\\''b'")
+          print("PASS: WPA2 validation, both candidate interfaces, active-client guard and failure cleanup")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/association.lua extracted/usr/lib/lua/luci/model/dx3300/association.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_association.lua extracted/usr/lib/lua/luci/controller/dx3300_association.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/association.htm extracted/usr/lib/lua/luci/view/dx3300/association.htm
+      - name: Add isolated DHCP lease probe
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/libexec/dx3300 overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/libexec/dx3300/dhcp-event <<'SH'
+          #!/bin/sh
+          # Deliberately never runs ifconfig, route, DNS or netifd commands.
+          case "$interface" in apcli0|apclii0) ;; *) exit 1;; esac
+          case "$1" in
+              bound|renew)
+                  printf 'DHCP_EVENT=%s\n' "$1"
+                  printf 'IP=%s\n' "$ip"
+                  printf 'NETMASK=%s\n' "$subnet"
+                  printf 'GATEWAY=%s\n' "$router"
+                  printf 'DNS=%s\n' "$dns"
+                  printf 'LEASE_SECONDS=%s\n' "$lease"
+                  ;;
+              deconfig|leasefail|nak) ;;
+              *) exit 1 ;;
+          esac
+          exit 0
+          SH
+          cat > overlay/usr/libexec/dx3300/dhcp-probe <<'SH'
+          #!/bin/sh
+          set -u
+          case "$1" in apcli0|apclii0) iface="$1";; *) exit 2;; esac
+          [ -d "/sys/class/net/$iface" ] || { echo "Interface unavailable."; exit 1; }
+          [ "$(uci -q get wireless.mesh.enabled)" != 1 ] || { echo "Existing mesh enabled."; exit 1; }
+          [ ! -d /sys/class/net/br-mesh ] || { echo "Existing mesh bridge detected."; exit 1; }
+          [ ! -e "/sys/class/net/$iface/master" ] || { echo "Client belongs to a bridge."; exit 1; }
+          [ ! -e "/var/run/udhcpc-$iface.pid" ] || { echo "Existing DHCP client detected."; exit 1; }
+          [ "$(cat "/sys/class/net/$iface/carrier" 2>/dev/null)" = 1 ] || { echo "No carrier; verify wireless association first."; exit 1; }
+          command -v ip >/dev/null 2>&1 || { echo "IP inspection tool unavailable."; exit 1; }
+          addresses="$(ip -4 addr show dev "$iface" 2>/dev/null)" || { echo "IP inspection failed."; exit 1; }
+          case "$addresses" in *"inet "*) echo "Interface already has an IPv4 address."; exit 1;; esac
+          lock="/tmp/dx3300-dhcp-$iface.lock"
+          mkdir "$lock" 2>/dev/null || { echo "Probe already running."; exit 1; }
+          trap 'rmdir "$lock" 2>/dev/null' EXIT
+          trap 'exit 1' HUP INT TERM
+          /sbin/udhcpc -f -n -q -t 3 -T 2 -i "$iface" -s /usr/libexec/dx3300/dhcp-event 2>&1
+          status=$?
+          printf 'PROBE_EXIT=%s\n' "$status"
+          exit "$status"
+          SH
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_dhcp.lua <<'LUA'
+          module("luci.controller.dx3300_dhcp", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_dhcp"}, call("action_probe"), _("Extender DHCP Test"), 95)
+          end
+          function action_probe()
+              local http = require "luci.http"
+              local dsp = require "luci.dispatcher"
+              local sys = require "luci.sys"
+              local uci = require("luci.model.uci").cursor()
+              local band = uci:get("dx3300_extender","uplink","band")
+              local iface = ({["2g"]="apcli0",["5g"]="apclii0"})[band]
+              local result = ""
+              if http.getenv("REQUEST_METHOD") == "POST" and dsp.context.authsession and dsp.context.urltoken and dsp.context.urltoken.stok and http.formvalue("confirm") == "1" then
+                  if iface then
+                      result = (sys.exec("/usr/libexec/dx3300/dhcp-probe "..iface) or ""):sub(1,8192)
+                  else
+                      result = "Choose a valid uplink profile first."
+                  end
+              end
+              require("luci.template").render("dx3300/dhcp",{iface=iface or "",result=result,url=dsp.build_url("admin","network","dx3300_dhcp")})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/dhcp.htm <<'HTM'
+          <%+header%>
+          <% local esc = require("luci.util").pcdata %>
+          <h2><%:Extender DHCP Test%></h2>
+          <p><%:Request a DHCP lease without applying its IP address, routes or DNS. This is a diagnostic only; it does not provide Internet access. A lease may temporarily be reserved on the upstream DHCP server.%></p>
+          <p><%:Client interface%>: <%=esc(iface)%></p>
+          <form method="post" action="<%=esc(url)%>">
+            <label><input type="checkbox" name="confirm" value="1" required="required" /> <%:Run a DHCP test on my authorized network%></label>
+            <input type="submit" class="cbi-button cbi-button-action" value="<%:Test DHCP%>" />
+          </form>
+          <pre><%=esc(result)%></pre>
+          <%+footer%>
+          HTM
+          sh -n overlay/usr/libexec/dx3300/dhcp-event
+          sh -n overlay/usr/libexec/dx3300/dhcp-probe
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_dhcp.lua
+          env interface=apcli0 ip=192.168.50.20 subnet=255.255.255.0 router=192.168.50.1 dns='192.168.50.1 1.1.1.1' lease=3600 sh overlay/usr/libexec/dx3300/dhcp-event bound > lease-test.txt
+          grep -Fx 'IP=192.168.50.20' lease-test.txt
+          grep -Fx 'GATEWAY=192.168.50.1' lease-test.txt
+          grep -Fx 'DNS=192.168.50.1 1.1.1.1' lease-test.txt
+          test -z "$(env interface=apclii0 sh overlay/usr/libexec/dx3300/dhcp-event deconfig)"
+          if env interface=eth0 sh overlay/usr/libexec/dx3300/dhcp-event bound; then exit 1; fi
+          if sh overlay/usr/libexec/dx3300/dhcp-probe eth0; then exit 1; fi
+          echo 'PASS: DHCP event reporting and fixed-interface guards; no host routing changes'
+          sudo install -D -o root -g root -m 0755 overlay/usr/libexec/dx3300/dhcp-event extracted/usr/libexec/dx3300/dhcp-event
+          sudo install -D -o root -g root -m 0755 overlay/usr/libexec/dx3300/dhcp-probe extracted/usr/libexec/dx3300/dhcp-probe
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_dhcp.lua extracted/usr/lib/lua/luci/controller/dx3300_dhcp.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/dhcp.htm extracted/usr/lib/lua/luci/view/dx3300/dhcp.htm
+      - name: Stage opt-in DHCP and IPv4 NAT configuration
+        run: |
+          set -euxo pipefail
+          mkdir -p output
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import shlex
+          root = Path("extracted")
+          network = root / "etc/config/network"
+          firewall = root / "etc/config/firewall"
+          def parse(text):
+              result = []
+              for line in text.splitlines():
+                  parts = shlex.split(line, comments=True)
+                  if not parts:
+                      continue
+                  if parts[0] == "config":
+                      result.append((tuple(parts[1:]), []))
+                  elif parts[0] in ("option", "list"):
+                      assert result and len(parts) == 3
+                      result[-1][1].append(tuple(parts))
+                  else:
+                      raise ValueError("Unexpected UCI statement")
+              return result
+          old_n = network.read_text()
+          old_f = firewall.read_text()
+          n = """
+          config interface 'dxuplink2g'
+              option ifname 'apcli0'
+              option proto 'dhcp'
+              option auto '0'
+              option metric '250'
+              option defaultroute '1'
+              option peerdns '1'
+              option delegate '0'
+
+          config interface 'dxuplink5g'
+              option ifname 'apclii0'
+              option proto 'dhcp'
+              option auto '0'
+              option metric '250'
+              option defaultroute '1'
+              option peerdns '1'
+              option delegate '0'
+          """
+          z = """
+          config zone 'dxextwan'
+              option name 'dxextwan'
+              list network 'dxuplink2g'
+              list network 'dxuplink5g'
+              option family 'ipv4'
+              option input 'REJECT'
+              option output 'ACCEPT'
+              option forward 'REJECT'
+              option masq '1'
+              option mtu_fix '1'
+
+          config forwarding 'dxext_lan_out'
+              option src 'lan'
+              option dest 'dxextwan'
+              option family 'ipv4'
+
+          config rule 'dxext_dhcp'
+              option name 'DX3300 Allow DHCP reply'
+              option src 'dxextwan'
+              option proto 'udp'
+              option src_port '67'
+              option dest_port '68'
+              option family 'ipv4'
+              option target 'ACCEPT'
+          """
+          # Keep staging snippets outside live UCI configs: stock Matrix uses
+          # OEM-managed firewall and creates br-mesh during startup. Never
+          # enable either uplink, reload firewall, or change a route at boot.
+          nn, zz = parse(n), parse(z)
+          assert len(nn)==2 and len(zz)==3
+          for i, (name, opts) in enumerate(nn):
+              d={k:v for t,k,v in opts if t=="option"}
+              assert name == ("interface", ("dxuplink2g","dxuplink5g")[i])
+              assert d["auto"]=="0" and d["proto"]=="dhcp"
+              assert d["ifname"]==("apcli0","apclii0")[i]
+              assert d["metric"]=="250" and d["delegate"]=="0"
+          zone={k:v for t,k,v in zz[0][1] if t=="option"}
+          assert zone["input"]==zone["forward"]=="REJECT"
+          assert zone["masq"]=="1" and zone["family"]=="ipv4"
+          assert {v for t,k,v in zz[0][1] if t=="list" and k=="network"}=={"dxuplink2g","dxuplink5g"}
+          assert {k:v for t,k,v in zz[1][1]}=={"src":"lan","dest":"dxextwan","family":"ipv4"}
+          assert {k:v for t,k,v in zz[2][1]}["dest_port"]=="68"
+          baseline_n, baseline_f=parse(old_n),parse(old_f)
+          assert not ({x[0] for x in baseline_n} & {x[0] for x in nn})
+          assert not ({x[0] for x in baseline_f} & {x[0] for x in zz})
+          dst=root/"usr/share/dx3300/routing"
+          dst.mkdir(parents=True, exist_ok=True)
+          (dst/"network.uci").write_text(n.lstrip())
+          (dst/"firewall.uci").write_text(z.lstrip())
+          assert network.read_text()==old_n and firewall.read_text()==old_f
+          (dst/"README.txt").write_text(
+              "STAGED CONFIGURATION ONLY. No activation on boot.\n"
+              "Before activation: verify radio mapping and exclusive client ownership;\n"
+              "resolve the stock mesh bridge lifecycle and DHCP client conflict;\n"
+              "verify upstream and LAN subnets do not overlap;\n"
+              "verify OEM firewall enforces inbound and forwarding restrictions;\n"
+              "verify route metrics, DNS and rollback on the real device.\n"
+              "Do not activate both candidate uplinks simultaneously.\n")
+          print("PASS: two inactive DHCP uplink definitions and isolated IPv4 NAT zone; original network/firewall unchanged")
+          PY
+          sudo cp extracted/usr/share/dx3300/routing/network.uci output/staged-network.uci
+          sudo cp extracted/usr/share/dx3300/routing/firewall.uci output/staged-firewall.uci
+          sudo cp extracted/usr/share/dx3300/routing/README.txt output/routing-readiness.txt
+      - name: Integrate standalone boot and inactive uplink definitions
+        run: |
+          set -euxo pipefail
+          sudo python3 - <<'PY'
+          import pathlib, re, json, hashlib
+          root=pathlib.Path("extracted")
+          boot=root/"etc/init.d/zyxel_lan"
+          network=root/"etc/config/network"
+          wireless=root/"etc/config/wireless"
+          firewall=root/"etc/config/firewall"
+          old_boot=boot.read_text()
+          old_network=network.read_text()
+          old_wireless=wireless.read_text()
+          old_firewall=firewall.read_bytes()
+          # The stock startup creates br-mesh even with mesh disabled.
+          # Keep the legacy startup sequence only for explicitly enabled mesh.
+          a=re.search(r"(?m)^([ \t]*)killall wapp 2>/dev/null[ \t]*$",old_boot)
+          b=re.search(r"(?m)^([ \t]*)usr/bin/wifi-backhaul\.sh &[ \t]*$",old_boot)
+          assert a and b and a.start()<b.start()
+          block=old_boot[a.start():b.end()]
+          assert "brctl addbr br-mesh" in block and "ApCliEnable=0" in block
+          guard='if [ "$(uci -q get wireless.mesh.enabled)" = "1" ]; then'
+          boot.write_text(old_boot[:a.start()]+guard+"\n"+block+"\nfi"+old_boot[b.end():])
+          # Prevent netifd from automatically creating the old bridge.
+          pattern=r"(?m)^config interface 'mesh'[ \t]*\n"
+          assert len(re.findall(pattern,old_network))==1
+          mesh_tail=re.split(pattern,old_network,maxsplit=1)[1].split("\nconfig ",1)[0]
+          assert not re.search(r"(?m)^\s*option\s+auto\s",mesh_tail)
+          network.write_text(re.sub(pattern,r"\g<0>\toption auto '0'\n",old_network,count=1))
+          assert "option enabled '0'" in old_wireless
+          assert wireless.read_text()==old_wireless
+          # Include independent DHCP uplink declarations in the new firmware.
+          # They stay inactive; the OEM firewall's live behavior is not yet verified.
+          definitions=(root/"usr/share/dx3300/routing/network.uci").read_text()
+          for name in ("dxuplink2g","dxuplink5g"):
+              assert name not in network.read_text() and name in definitions
+          assert definitions.count("option auto '0'")==2
+          network.write_text(network.read_text().rstrip()+"\n\n"+definitions)
+          assert firewall.read_bytes()==old_firewall
+          assert boot.read_text().count(guard)==1
+          # Preserve all unrelated boot statements and LAN/DSL declarations.
+          expected=old_boot[:a.start()]+guard+"\n"+block+"\nfi"+old_boot[b.end():]
+          assert boot.read_text()==expected
+          assert "option ifname 'nas10'" in network.read_text()
+          assert "config interface 'lan'" in network.read_text()
+          report={
+              "legacy_mesh_startup":"conditional on explicit wireless.mesh.enabled=1",
+              "legacy_mesh_auto":False,
+              "new_uplinks_auto":False,
+              "live_firewall_modified":False,
+              "standalone_rootfs":True,
+              "overlay_installation_required":False,
+              "flashable":False,
+              "device_runtime_verified":False,
+              "boot_script_sha256":hashlib.sha256(boot.read_bytes()).hexdigest(),
+              "network_config_sha256":hashlib.sha256(network.read_bytes()).hexdigest()
+          }
+          pathlib.Path("output/standalone-integration.json").write_text(json.dumps(report,indent=2)+"\n")
+          print("PASS: default legacy bridge startup conflict removed; independent DHCP definitions inactive; original firewall preserved")
+          PY
+          sudo sh -n extracted/etc/init.d/zyxel_lan
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, tempfile
+          text=Path("extracted/etc/init.d/zyxel_lan").read_text()
+          start=text.index('if [ "$(uci -q get wireless.mesh.enabled)" = "1" ]; then')
+          finish=text.index("\nfi",start)+3
+          guard=text[start:finish]
+          # Exercise the actual conditional with mocked commands, not real network operations.
+          for enabled in ("0","1",""):
+              with tempfile.TemporaryDirectory() as d:
+                  script="uci() { printf '%s' '"+enabled+"'; }\n"
+                  script+="killall() { :; }\nbrctl() { echo bridge-request; }\nifconfig() { :; }\nchroot() { :; }\nsleep() { :; }\n"
+                  script+=guard.replace("usr/bin/wifi-backhaul.sh &","echo legacy-backhaul-request")+"\n"
+                  r=subprocess.run(["sh","-c",script],capture_output=True,text=True,check=True)
+                  assert ("bridge-request" in r.stdout)==(enabled=="1")
+                  assert ("legacy-backhaul-request" in r.stdout)==(enabled=="1")
+          print("PASS: legacy mesh boot guard tested disabled, enabled and missing configuration")
+          PY
+      - name: Add bounded reconnect decision model
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua <<'LUA'
+          -- Pure policy only. No credentials, commands, timers or device writes.
+          local M = {}
+          local delays = {5, 10, 20, 40, 80, 160, 300}
+          function M.new(band)
+              assert(band == "2g" or band == "5g")
+              return {band=band, failures=0, due=0, pending=false}
+          end
+          function M.tick(s, now, o)
+              assert(type(now) == "number" and now >= 0)
+              if o.enabled ~= true or o.exclusive ~= true or o.mesh ~= false or o.band ~= s.band then
+                  s.failures, s.due, s.pending = 0, 0, false
+                  return "hold"
+              end
+              if o.associated == true and o.lease == true then
+                  s.failures, s.due, s.pending = 0, 0, false
+                  return "healthy"
+              end
+              if o.associated ~= false and o.associated ~= true then return "hold" end
+              if o.associated == true and o.lease ~= false then return "hold" end
+              if s.pending or now < s.due then return "wait" end
+              s.pending = true
+              return o.associated == false and "request_association" or "request_dhcp"
+          end
+          function M.complete(s, now)
+              if not s.pending then return false end
+              s.pending = false
+              s.failures = math.min(s.failures + 1, #delays)
+              s.due = now + delays[s.failures]
+              return true
+          end
+          return M
+          LUA
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua
+          lua5.1 - <<'LUA'
+          local m = dofile("overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua")
+          for _, band in ipairs({"2g","5g"}) do
+              local s=m.new(band)
+              local o={enabled=false, exclusive=true, mesh=false, band=band, associated=false, lease=false}
+              assert(m.tick(s,0,o)=="hold")
+              o.enabled=true
+              o.mesh=true
+              assert(m.tick(s,0,o)=="hold")
+              o.mesh=false
+              o.exclusive=false
+              assert(m.tick(s,0,o)=="hold")
+              o.exclusive=true
+              o.band=band=="2g" and "5g" or "2g"
+              assert(m.tick(s,0,o)=="hold")
+              o.band=band
+              o.associated=nil
+              assert(m.tick(s,0,o)=="hold")
+              o.associated=false
+              assert(m.tick(s,0,o)=="request_association")
+              assert(m.tick(s,1,o)=="wait")
+              assert(m.complete(s,1) and not m.complete(s,1))
+              assert(m.tick(s,5,o)=="wait")
+              assert(m.tick(s,6,o)=="request_association")
+              assert(m.complete(s,6) and s.due==16)
+              local now=16
+              for _=1,12 do
+                  assert(m.tick(s,now,o)=="request_association")
+                  assert(m.complete(s,now))
+                  assert(s.due-now<=300)
+                  now=s.due
+              end
+              assert(s.due-now==0 and s.failures==7)
+              o.associated=true
+              assert(m.tick(s,now,o)=="request_dhcp")
+              assert(m.complete(s,now))
+              o.lease=true
+              assert(m.tick(s,now+1,o)=="healthy" and s.failures==0)
+              o.lease=false
+              assert(m.tick(s,now+2,o)=="request_dhcp")
+              o.enabled=false
+              assert(m.tick(s,now+3,o)=="hold" and not s.pending)
+          end
+          print("PASS: reconnect decision policy for both bands, ownership guards, single pending request, bounded retry and recovery reset")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua extracted/usr/lib/lua/luci/model/dx3300/reconnect.lua
+          printf '%s\n' 'Pure reconnect decision policy installed; host tests only. No scheduler, persistent credentials, device actions or automatic startup enabled. Runtime verification remains required.' > output/reconnect-policy.txt
+      - name: Integrate tested Matrix backhaul UI correction
+        run: |
+          set -euo pipefail
+          mkdir -p ui-check
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import re, hashlib, json, difflib
+          p=Path("extracted/usr/lib/lua/luci/model/cbi/mesh_backhaul.lua")
+          assert p.is_file() and not p.is_symlink()
+          before=p.read_text()
+          old_line=next((l for l in before.splitlines() if "var safeSsid = net.ssid.replace(" in l),None)
+          assert old_line and before.count(old_line)==1
+          indent=old_line[:len(old_line)-len(old_line.lstrip())]
+          helper='function escapeText(value) { return String(value == null ? "" : value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\\x27/g, "&#39;"); }'
+          after=before.replace(old_line,indent+helper,1)
+          old_button=next((l for l in after.splitlines() if "onclick=" in l and "selectWifi(" in l and "safeSsid" in l),None)
+          assert old_button and after.count(old_button)==1
+          pad=old_button[:len(old_button)-len(old_button.lstrip())]
+          new_button=pad+"""'<td style="padding:8px;"><button type="button" class="btn cbi-button cbi-button-apply" data-ssid="' + escapeText(net.ssid) + '" data-bssid="' + escapeText(net.bssid) + '" data-channel="' + escapeText(net.channel) + '" onclick="selectWifi(this.getAttribute(\\'data-ssid\\'), this.getAttribute(\\'data-bssid\\'), this.getAttribute(\\'data-channel\\'))">Select</button></td>' +"""
+          after=after.replace(old_button,new_button,1)
+          after,n=re.subn(r"\+\s*net\.(ssid|bssid|channel|signal|security|rssi|auth|encryption)\s*\+",lambda m:"+ escapeText(net."+m.group(1)+") +",after)
+          assert n>=2 and "safeSsid" not in after
+          assert after.count("data-ssid=")==1
+          # Confirm the existing selected-network fields are not changed.
+          assert 'function selectWifi(ssid, bssid, channel)' in after
+          p.write_text(after)
+          out=Path("ui-check")
+          (out/"mesh_backhaul.lua").write_text(after)
+          (out/"mesh_backhaul.patch").write_text("".join(difflib.unified_diff(before.splitlines(True),after.splitlines(True),fromfile="a/mesh_backhaul.lua",tofile="b/mesh_backhaul.lua")))
+          (out/"escape-test.js").write_text(helper+'''
+          const assert = require("node:assert/strict");
+          assert.equal(escapeText("Home Wi-Fi"), "Home Wi-Fi");
+          assert.equal(escapeText("Orkun's Wi-Fi"), "Orkun&#39;s Wi-Fi");
+          assert.equal(escapeText('A "quoted" name & B'), 'A &quot;quoted&quot; name &amp; B');
+          assert.equal(escapeText("A < B"), "A &lt; B");
+          assert.equal(escapeText(null), "");
+          console.log("PASS: network name and attribute encoding");
+          ''')
+          (out/"summary.json").write_text(json.dumps({"scope":"Matrix V17 network selection UI only","changed_file":str(p),"before_sha256":hashlib.sha256(before.encode()).hexdigest(),"after_sha256":hashlib.sha256(after.encode()).hexdigest(),"escaped_display_fields":n,"limits":"Does not implement dual-band radio activation, fix DSL, change firewall, or produce an installable firmware. Device testing required."},indent=2)+"\n")
+          print((out/"summary.json").read_text())
+          PY
+          luac5.1 -p ui-check/mesh_backhaul.lua
+          node ui-check/escape-test.js
+          cp ui-check/mesh_backhaul.patch ui-check/summary.json output/
+      - name: Add read-only DSL and PTM diagnostics to LuCI
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua <<'LUA'
+          local M = {}
+          local function num(v)
+              return type(v) == "string" and v:match("^%s*(%d+)%s*$") or nil
+          end
+          function M.collect(read)
+              local raw = read("/proc/tc3162/adsl_stats") or ""
+              local link = raw:match("DSL link status:%s*(%a+)")
+              if link ~= "up" and link ~= "down" then link = "unknown" end
+              local modules = {}
+              for line in (read("/proc/modules") or ""):gmatch("[^\r\n]+") do
+                  local name = line:match("^(%w[%w_]*)%s")
+                  if name then modules[name] = true end
+              end
+              local rows = {}
+              for _,name in ipairs({"nas8","nas9","nas10","nas8.35","nas9.35","nas10.35"}) do
+                  local base = "/sys/class/net/" .. name .. "/"
+                  local state = read(base .. "operstate")
+                  local rx = num(read(base .. "statistics/rx_packets"))
+                  local tx = num(read(base .. "statistics/tx_packets"))
+                  if state or rx or tx then
+                      state = state and state:match("^%s*([%a]+)%s*$") or "unknown"
+                      if state ~= "up" and state ~= "down" and state ~= "unknown" and state ~= "dormant" then state = "unknown" end
+                      rows[#rows+1] = {name=name,state=state,rx=rx or "-",tx=tx or "-"}
+                  end
+              end
+              return {link=link,down=raw:match("near%-end fast channel bit rate:%s*(%d+)") or "-",up=raw:match("far%-end fast channel bit rate:%s*(%d+)") or "-",dmt=modules.tc3162_dmt and "loaded" or "not listed",ptm=modules.mt7510ptm and "loaded" or "not listed",rows=rows}
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua <<'LUA'
+          module("luci.controller.dx3300_dsl", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_dsl"}, call("action_status"), _("DSL / PTM Status"), 97)
+          end
+          function action_status()
+              local fs = require "nixio.fs"
+              local status = require("luci.model.dx3300.dsl_status").collect(fs.readfile)
+              require("luci.template").render("dx3300/dsl_status",{status=status})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm <<'HTM'
+          <%+header%>
+          <h2><%:DSL / PTM Status%></h2>
+          <p><%:Read-only diagnostics. DSL synchronization and packet counters do not establish PPPoE or Internet connectivity.%></p>
+          <table class="cbi-section-table">
+          <tr><th>DSL</th><td><%=status.link%></td></tr>
+          <tr><th><%:Fast downstream (kbps)%></th><td><%=status.down%></td></tr>
+          <tr><th><%:Fast upstream (kbps)%></th><td><%=status.up%></td></tr>
+          <tr><th>DMT</th><td><%=status.dmt%></td></tr>
+          <tr><th>PTM</th><td><%=status.ptm%></td></tr>
+          </table>
+          <table class="cbi-section-table">
+          <tr><th><%:Interface%></th><th><%:State%></th><th>RX</th><th>TX</th></tr>
+          <% for _,r in ipairs(status.rows) do %>
+          <tr><td><%=r.name%></td><td><%=r.state%></td><td><%=r.rx%></td><td><%=r.tx%></td></tr>
+          <% end %>
+          </table>
+          <%+footer%>
+          HTM
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          lua5.1 - <<'LUA'
+          local m=dofile("overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua")
+          local data={
+            ["/proc/tc3162/adsl_stats"]="DSL link status: up\nnear-end fast channel bit rate: 79815 kbps\nfar-end fast channel bit rate: 20478 kbps\n",
+            ["/proc/modules"]="tc3162_dmt 123 0 - Live 0x0\nmt7510ptm 123 0 - Live 0x0\n",
+            ["/sys/class/net/nas9/operstate"]="up\n",
+            ["/sys/class/net/nas9/statistics/rx_packets"]="17\n",
+            ["/sys/class/net/nas9/statistics/tx_packets"]="25\n"
+          }
+          local s=m.collect(function(p) return data[p] end)
+          assert(s.link=="up" and s.down=="79815" and s.up=="20478")
+          assert(s.dmt=="loaded" and s.ptm=="loaded")
+          assert(#s.rows==1 and s.rows[1].name=="nas9" and s.rows[1].rx=="17")
+          local absent=m.collect(function() return nil end)
+          assert(absent.link=="unknown" and #absent.rows==0 and absent.ptm=="not listed")
+          data["/sys/class/net/nas9/operstate"]="<invalid>"
+          data["/sys/class/net/nas9/statistics/rx_packets"]="invalid"
+          s=m.collect(function(p) return data[p] end)
+          assert(s.rows[1].state=="unknown" and s.rows[1].rx=="-")
+          print("PASS: read-only DSL status, PTM/DMT module detection, nas9 counters, missing and invalid input")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua extracted/usr/lib/lua/luci/model/dx3300/dsl_status.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm extracted/usr/lib/lua/luci/view/dx3300/dsl_status.htm
+          printf '%s\n' 'DSL/PTM diagnostics are read-only. No module loading, WAN migration, routing changes or automatic DSL startup implemented.' > output/dsl-status.txt
+      - name: Stage opt-in PTM initialization with host tests
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/etc/config overlay/etc/init.d overlay/usr/libexec
+          cat > overlay/etc/config/dx3300_ptm <<'UCI'
+          config ptm 'settings'
+              option enabled '0'
+          UCI
+          cat > overlay/usr/libexec/dx3300-ptm-init <<'SH'
+          #!/bin/sh
+          # Optional PTM initialization; no WAN or routing changes.
+          ptm_loaded() { grep -q '^mt7510ptm ' /proc/modules; }
+          dmt_loaded() { grep -q '^tc3162_dmt ' /proc/modules; }
+          dsl_up() { grep -q '^DSL link status:[[:space:]]*up[[:space:]]*$' /proc/tc3162/adsl_stats; }
+          ptm_interface_exists() { [ -d /sys/class/net/nas8 ] || [ -d /sys/class/net/nas9 ]; }
+          load_ptm() {
+              [ "$(uname -r)" = "3.18.21" ] || return 1
+              [ -f /lib/modules/3.18.21/mt7510ptm.ko ] || return 1
+              insmod /lib/modules/3.18.21/mt7510ptm.ko
+          }
+          ptm_init() {
+              if ptm_loaded; then
+                  ptm_interface_exists || return 1
+                  return 0
+              fi
+              dmt_loaded && dsl_up || return 2
+              ptm_interface_exists && return 1
+              load_ptm || return 1
+              ptm_loaded && ptm_interface_exists || return 1
+          }
+          SH
+          cat > overlay/etc/init.d/dx3300_ptm <<'SH'
+          #!/bin/sh /etc/rc.common
+          START=98
+          start() {
+              [ "$(uci -q get dx3300_ptm.settings.enabled)" = "1" ] || return 0
+              . /usr/libexec/dx3300-ptm-init
+              local n=0 rc=0
+              while [ "$n" -lt 12 ]; do
+                  rc=0
+                  ptm_init || rc=$?
+                  case "$rc" in
+                      0) logger -t dx3300-ptm "PTM initialized; WAN configuration unchanged"; return 0 ;;
+                      2) n=$((n+1)); sleep 5 ;;
+                      *) logger -t dx3300-ptm "PTM initialization failed; WAN configuration unchanged"; return 1 ;;
+                  esac
+              done
+              logger -t dx3300-ptm "DSL not ready; PTM initialization deferred"
+              return 1
+          }
+          stop() { :; }
+          SH
+          sh -n overlay/usr/libexec/dx3300-ptm-init
+          sh -n overlay/etc/init.d/dx3300_ptm
+          sh -eu <<'SH'
+          . overlay/usr/libexec/dx3300-ptm-init
+          dmt=0; dsl=0; loaded=0; iface=0; calls=0
+          ptm_loaded() { [ "$loaded" = 1 ]; }
+          dmt_loaded() { [ "$dmt" = 1 ]; }
+          dsl_up() { [ "$dsl" = 1 ]; }
+          ptm_interface_exists() { [ "$iface" = 1 ]; }
+          load_ptm() { calls=$((calls+1)); loaded=1; iface=1; }
+          rc=0; ptm_init || rc=$?
+          [ "$rc" = 2 ]; [ "$calls" = 0 ]
+          dmt=1; rc=0; ptm_init || rc=$?
+          [ "$rc" = 2 ]; [ "$calls" = 0 ]
+          dsl=1; ptm_init
+          [ "$calls" = 1 ]
+          ptm_init
+          [ "$calls" = 1 ]
+          iface=0; rc=0; ptm_init || rc=$?
+          [ "$rc" = 1 ]; [ "$calls" = 1 ]
+          loaded=0; iface=1; rc=0; ptm_init || rc=$?
+          [ "$rc" = 1 ]; [ "$calls" = 1 ]
+          iface=0; load_ptm() { calls=$((calls+1)); return 1; }
+          rc=0; ptm_init || rc=$?
+          [ "$rc" = 1 ]; [ "$calls" = 2 ]
+          echo "PASS: opt-in PTM initialization guard, DSL readiness, idempotence and failure handling; mock only"
+          SH
+          sudo install -D -o root -g root -m 0644 overlay/etc/config/dx3300_ptm extracted/etc/config/dx3300_ptm
+          sudo install -D -o root -g root -m 0755 overlay/etc/init.d/dx3300_ptm extracted/etc/init.d/dx3300_ptm
+          sudo install -D -o root -g root -m 0644 overlay/usr/libexec/dx3300-ptm-init extracted/usr/libexec/dx3300-ptm-init
+          test ! -e extracted/etc/rc.d/S98dx3300_ptm
+          printf '%s\n' 'Optional PTM initialization staged; disabled by default with no boot link. Existing WAN, NAT, and DSL settings untouched. Device validation required.' > output/ptm-init.txt
+      - name: Add explicit DSL WAN PPPoE configuration in LuCI
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/model/cbi
+          cat > overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua <<'LUA'
+          local M = {}
+          local bases = {nas8=true,nas9=true,nas10=true}
+          function M.base(value)
+              if type(value) ~= "string" then return nil end
+              if bases[value] then return value end
+              local base = value:match("^(nas%d+)%.35$")
+              if base and bases[base] then return base end
+          end
+          function M.select(value, exists, set)
+              if value == "keep" then return true end
+              local base = M.base(value)
+              if not base or not exists(base) then return false end
+              -- Reuse existing WAN section and firewall membership.
+              -- No shell invocation, module loading or routing changes here.
+              return set("ifname",value) and set("device",value) and set("proto","pppoe") or false
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua <<'LUA'
+          local p = require "luci.model.dx3300.dsl_wan"
+          local fs = require "nixio.fs"
+          local m = Map("network", translate("DSL WAN / PPPoE"),
+              translate("Explicitly select a detected PTM interface and enter your ISP PPPoE credentials. VLAN 35 is available for testing. Save & Apply can interrupt WAN service; use local Ethernet management. The existing WAN and firewall section is reused. PTM initialization and ISP response must be verified separately."))
+          local s = m:section(NamedSection, "wan", "interface", translate("Existing WAN"))
+          s.addremove = false
+          local function exists(base)
+              return fs.access("/sys/class/net/" .. base)
+          end
+          local current = s:option(DummyValue,"_current",translate("Current interface"))
+          function current.cfgvalue(self, section)
+              return m.uci:get("network",section,"ifname") or "-"
+          end
+          local transport = s:option(ListValue, "_transport", translate("DSL transport"))
+          transport:value("keep",translate("Keep current WAN interface"))
+          for _,base in ipairs({"nas9","nas8","nas10"}) do
+              if exists(base) then
+                  transport:value(base,base)
+                  transport:value(base .. ".35",base .. ".35 (VLAN 35)")
+              end
+          end
+          transport.rmempty = false
+          function transport.cfgvalue(self,section) return "keep" end
+          function transport.validate(self,value)
+              if value == "keep" then return value end
+              local base = p.base(value)
+              if base and exists(base) then return value end
+              return nil, translate("Select a detected PTM interface.")
+          end
+          function transport.write(self,section,value)
+              return p.select(value,exists,function(k,v) return m.uci:set("network",section,k,v) end)
+          end
+          local user = s:option(Value,"username",translate("PPPoE username"))
+          user.rmempty = true
+          local pass = s:option(Value,"password",translate("PPPoE password"))
+          pass.password = true
+          pass.rmempty = true
+          return m
+          LUA
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua
+          lua5.1 - <<'LUA'
+          local m=dofile("overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua")
+          local changes={}
+          local function exists(n) return n=="nas9" end
+          local function set(k,v) changes[k]=v; return true end
+          assert(m.select("keep",exists,set) and next(changes)==nil)
+          assert(not m.select("nas10.35",exists,set) and next(changes)==nil)
+          assert(not m.select("nas9.36",exists,set) and next(changes)==nil)
+          assert(not m.select("eth0",exists,set) and next(changes)==nil)
+          assert(m.select("nas9.35",exists,set))
+          assert(changes.ifname=="nas9.35" and changes.device=="nas9.35" and changes.proto=="pppoe")
+          for _,base in ipairs({"nas8","nas9","nas10"}) do
+              assert(m.base(base)==base and m.base(base..".35")==base)
+          end
+          assert(not m.base("nas9.35;bad") and not m.base(nil))
+          print("PASS: explicit PPPoE transport selection, VLAN 35 validation, missing-interface guard, and keep-current behavior")
+          LUA
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p=Path("extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua")
+          s=p.read_text()
+          anchor='    entry({"admin","network","dx3300_dsl"}, call("action_status"), _("DSL / PTM Status"), 97)'
+          assert s.count(anchor)==1
+          p.write_text(s.replace(anchor,anchor+'\n    entry({"admin","network","dx3300_dsl_wan"}, cbi("dx3300_dsl_wan"), _("DSL WAN / PPPoE"), 98)'))
+          PY
+          luac5.1 -p extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua extracted/usr/lib/lua/luci/model/dx3300/dsl_wan.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua extracted/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua
+          printf '%s\n' 'Explicit DSL WAN configuration UI staged. No default WAN change. Native PPPoE and VLAN creation, ISP response, OEM NAT behavior and LuCI Apply require live device validation.' > output/dsl-wan.txt
+      - name: Add hardware-discovered LED management using native system configuration
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/model/cbi overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/leds.lua <<'LUA'
+          local M = {}
+          local supported = {none=true,["default-on"]=true,timer=true,netdev=true}
+          function M.valid_name(s)
+              return type(s)=="string" and #s>0 and #s<=128 and s~="." and s~=".." and s:match("^[%w_:%-%.]+$")~=nil
+          end
+          function M.parse_triggers(text)
+              local result, active = {}, nil
+              for word in (text or ""):gmatch("%S+") do
+                  local current=word:match("^%[([%w_%-]+)%]$")
+                  local name=current or word
+                  if name:match("^[%w_%-]+$") then
+                      result[name]=true
+                      if current then active=current end
+                  end
+              end
+              return result,active
+          end
+          function M.collect(list,read)
+              local rows={}
+              for _,name in ipairs(list or {}) do
+                  if M.valid_name(name) then
+                      local base="/sys/class/leds/"..name.."/"
+                      local raw=read(base.."trigger")
+                      if raw then
+                          local triggers,active=M.parse_triggers(raw)
+                          local brightness=(read(base.."brightness") or ""):match("^%s*(%d+)%s*$")
+                          local max=(read(base.."max_brightness") or ""):match("^%s*(%d+)%s*$")
+                          rows[#rows+1]={name=name,triggers=triggers,active=active or "unknown",brightness=brightness or "-",max=max or "-"}
+                      end
+                  end
+              end
+              table.sort(rows,function(a,b) return a.name<b.name end)
+              return rows
+          end
+          function M.allowed(rows,name,trigger)
+              if not M.valid_name(name) or not supported[trigger] then return false end
+              for _,r in ipairs(rows) do
+                  if r.name==name then return r.triggers[trigger]==true end
+              end
+              return false
+          end
+          function M.names(fs,path)
+              local result={}
+              if fs.access(path) then
+                  local iter=fs.dir(path)
+                  if iter then for n in iter do
+                      if M.valid_name(n) then result[#result+1]=n end
+                  end end
+              end
+              table.sort(result)
+              return result
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_leds.lua <<'LUA'
+          module("luci.controller.dx3300_leds", package.seeall)
+          function index()
+              entry({"admin","system","dx3300_led_status"},call("status"),_("Hardware LED Status"),95)
+              entry({"admin","system","dx3300_led_config"},cbi("dx3300_led_config"),_("Hardware LED Configuration"),96)
+          end
+          function status()
+              local fs=require "nixio.fs"
+              local p=require "luci.model.dx3300.leds"
+              local rows=p.collect(p.names(fs,"/sys/class/leds"),fs.readfile)
+              require("luci.template").render("dx3300/led_status",{rows=rows})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/led_status.htm <<'HTM'
+          <%+header%>
+          <h2><%:Hardware LED Status%></h2>
+          <p><%:Only kernel-exposed LED devices are listed. Physical LED labels and OEM-managed LEDs require hardware validation.%></p>
+          <% if #rows == 0 then %>
+          <p><%:No LED devices exposed through sysfs. The OEM driver may control LEDs through a separate interface.%></p>
+          <% else %>
+          <table class="cbi-section-table">
+          <tr><th><%:Device%></th><th><%:Current trigger%></th><th><%:Brightness%></th><th><%:Maximum%></th></tr>
+          <% for _,r in ipairs(rows) do %>
+          <tr><td><%=r.name%></td><td><%=r.active%></td><td><%=r.brightness%></td><td><%=r.max%></td></tr>
+          <% end %>
+          </table>
+          <% end %>
+          <%+footer%>
+          HTM
+          cat > overlay/usr/lib/lua/luci/model/cbi/dx3300_led_config.lua <<'LUA'
+          local fs=require "nixio.fs"
+          local p=require "luci.model.dx3300.leds"
+          local rows=p.collect(p.names(fs,"/sys/class/leds"),fs.readfile)
+          local m=Map("system",translate("Hardware LED Configuration"),
+              translate("Uses the native OpenWrt system LED service and detected kernel devices. Existing OEM mappings are not replaced. Apply only to LEDs you can identify on this router. OEM services may override LED state."))
+          local s=m:section(TypedSection,"led",translate("LED configuration"))
+          s.anonymous=true
+          s.addremove=#rows>0
+          local function recognized(name)
+              for _,r in ipairs(rows) do if r.name==name then return true end end
+              return false
+          end
+          function s.filter(self,section)
+              local name=m.uci:get("system",section,"sysfs")
+              local trig=m.uci:get("system",section,"trigger") or "none"
+              -- Hide unrelated or unsupported existing mappings without deleting them.
+              if name and not p.allowed(rows,name,trig) then return false end
+              return true
+          end
+          local name=s:option(Value,"name",translate("Description"))
+          name.rmempty=false
+          local device=s:option(ListValue,"sysfs",translate("Detected LED"))
+          device.rmempty=false
+          for _,r in ipairs(rows) do device:value(r.name,r.name) end
+          function device.validate(self,v)
+              if recognized(v) then return v end
+              return nil,translate("Select an existing LED device.")
+          end
+          local trigger=s:option(ListValue,"trigger",translate("Behavior"))
+          trigger.rmempty=false
+          for _,v in ipairs({"none","default-on","timer","netdev"}) do
+              for _,r in ipairs(rows) do
+                  if p.allowed(rows,r.name,v) then trigger:value(v,v); break end
+              end
+          end
+          function trigger.validate(self,v,section)
+              local d=device:formvalue(section) or device:cfgvalue(section)
+              if p.allowed(rows,d,v) then return v end
+              return nil,translate("This LED does not advertise that trigger.")
+          end
+          local enabled=s:option(Flag,"default",translate("Default on"))
+          enabled.rmempty=false
+          local on=s:option(Value,"delayon",translate("On time (ms)"))
+          on:depends("trigger","timer")
+          on.datatype="range(1,60000)"
+          on.default="500"
+          on.rmempty=false
+          local off=s:option(Value,"delayoff",translate("Off time (ms)"))
+          off:depends("trigger","timer")
+          off.datatype="range(1,60000)"
+          off.default="500"
+          off.rmempty=false
+          local net=s:option(ListValue,"dev",translate("Network device"))
+          net:depends("trigger","netdev")
+          net.rmempty=false
+          local interfaces=p.names(fs,"/sys/class/net")
+          local known={}
+          for _,n in ipairs(interfaces) do net:value(n,n); known[n]=true end
+          function net.validate(self,v)
+              if known[v] then return v end
+              return nil,translate("Select an existing network interface.")
+          end
+          local mode=s:option(ListValue,"mode",translate("Activity"))
+          mode:depends("trigger","netdev")
+          mode:value("link",translate("Link"))
+          mode:value("tx",translate("Transmit"))
+          mode:value("rx",translate("Receive"))
+          mode:value("link tx rx",translate("Link and activity"))
+          mode.rmempty=false
+          -- LuCI Save & Apply uses the existing system UCI apply mechanism.
+          return m
+          LUA
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/leds.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_leds.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/model/cbi/dx3300_led_config.lua
+          lua5.1 - <<'LUA'
+          local p=dofile("overlay/usr/lib/lua/luci/model/dx3300/leds.lua")
+          local data={
+            ["/sys/class/leds/dsl:green/trigger"]="none [netdev] timer",
+            ["/sys/class/leds/dsl:green/brightness"]="1\n",
+            ["/sys/class/leds/dsl:green/max_brightness"]="255\n",
+            ["/sys/class/leds/power/trigger"]="[default-on] none"
+          }
+          local rows=p.collect({"power","../bad","dsl:green","missing"},function(n) return data[n] end)
+          assert(#rows==2 and rows[1].name=="dsl:green")
+          assert(rows[1].active=="netdev" and rows[1].brightness=="1")
+          assert(p.allowed(rows,"dsl:green","netdev"))
+          assert(p.allowed(rows,"dsl:green","timer"))
+          assert(not p.allowed(rows,"power","timer"))
+          assert(not p.allowed(rows,"../bad","none"))
+          assert(not p.allowed(rows,"missing","none"))
+          assert(not p.allowed(rows,"power","unexpected"))
+          assert(#p.collect({},function() return nil end)==0)
+          assert(not p.valid_name(".") and not p.valid_name(".."))
+          print("PASS: hardware LED discovery, advertised trigger validation, missing device handling and no fixed GPIO mapping")
+          LUA
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p=Path("extracted/etc/init.d/led")
+          s=p.read_text()
+          assert "config_load system" in s and "config_foreach" in s
+          assert "sysfs" in s and "trigger" in s
+          print("PASS: Matrix native LED service consumes system UCI configuration")
+          PY
+          for f in usr/lib/lua/luci/model/dx3300/leds.lua usr/lib/lua/luci/controller/dx3300_leds.lua usr/lib/lua/luci/view/dx3300/led_status.htm usr/lib/lua/luci/model/cbi/dx3300_led_config.lua; do
+            sudo install -D -o root -g root -m 0644 "overlay/$f" "extracted/$f"
+          done
+          printf '%s\n' 'LED status and native UCI configuration staged. Existing system config, GPIO mappings and OEM LED services untouched. Actual hardware names, apply behavior and OEM ownership require device validation.' > output/led-management.txt
+      - name: Apply and test R10 Wi-Fi survey and DSL corrections
+        run: |
+          set -euxo pipefail
+          mkdir -p r10/overlay r10/tests
+          cat > r10/original.sha256 <<'SUM'
+          ac40ce75431d36953e32b19c67d420b952e3d5b7fde6df96558b4634907b7473  extracted/etc/init.d/dx3300_ptm
+          fc7afd6d5e535705fd54b7875c188beaec46693588517d94e09621a3960a9289  extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          d1518874f4d65623ce23424ce370a83ce0873c861e6192d3a992b5f825c224ec  extracted/usr/lib/lua/luci/controller/dx3300_survey.lua
+          ddbc12ad2826cbec382f8a08575999e538d4a510a4f9c7dc4dc143264ff0c33c  extracted/usr/lib/lua/luci/model/cbi/mesh_backhaul.lua
+          e2fe56946f8653473ebb75fad42573395290d26c25a177de16ea0b4b642e81da  extracted/usr/lib/lua/luci/model/dx3300/dsl_status.lua
+          e704193917e70bd31b73d6158f3a18fe031ce1e26099879e98366e19c7bf90bf  extracted/usr/lib/lua/luci/model/dx3300/survey.lua
+          c55c377c2c8313d122ce3692816c010085176f72c2a41378ce1395f05334e4b9  extracted/usr/lib/lua/luci/view/dx3300/dsl_status.htm
+          2eaa09e3f25a78da8e40e4dcd3d84cab976aee00c7771dd0720fc4292ee4ac44  extracted/usr/lib/lua/luci/view/dx3300/survey.htm
+          53be3f7d86e05818c56a3247ef38687a12003236e7c97374067b9f41e8895356  extracted/usr/libexec/dx3300-ptm-init
+          SUM
+          sudo sha256sum -c r10/original.sha256
+          mkdir -p "$(dirname 'r10/overlay/etc/init.d/dx3300_ptm')"
+          cat > 'r10/overlay/etc/init.d/dx3300_ptm' <<'R10_EOF'
+          #!/bin/sh /etc/rc.common
+          START=99
+          start() {
+              [ "$(uci -q get dx3300_ptm.settings.enabled)" = "1" ] || return 0
+              /usr/libexec/dx3300-ptm-init start >/dev/null 2>&1 &
+          }
+          # No module unload or DSL reset: stopping this service must not drop the line.
+          stop() { :; }
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua')"
+          cat > 'r10/overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua' <<'R10_EOF'
+          module("luci.controller.dx3300_dsl", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_dsl"}, call("action_status"), _("DSL / PTM Status"), 97)
+              entry({"admin","network","dx3300_dsl_wan"}, cbi("dx3300_dsl_wan"), _("DSL WAN / PPPoE"), 98)
+          end
+          function action_status()
+              local fs = require "nixio.fs"
+              local http = require "luci.http"
+              local dsp = require "luci.dispatcher"
+              local sys = require "luci.sys"
+              local uci = require("luci.model.uci").cursor()
+              local message = ""
+              if http.getenv("REQUEST_METHOD")=="POST" and dsp.context.authsession and dsp.context.urltoken and dsp.context.urltoken.stok and http.formvalue("confirm")=="1" then
+                  local action=http.formvalue("action")
+                  if action=="start" then
+                      local rc=sys.call("(/usr/libexec/dx3300-ptm-init start >/dev/null 2>&1 </dev/null &)")
+                      message=rc==0 and "Start requested; refresh to see progress and link status." or "Could not start DSL worker."
+                  elseif action=="save_boot" then
+                      local enabled=http.formvalue("boot")=="1" and "1" or "0"
+                      if uci:set("dx3300_ptm","settings","enabled",enabled) and uci:commit("dx3300_ptm") then
+                          message="Boot preference saved."
+                      else
+                          uci:revert("dx3300_ptm")
+                          message="Could not save boot preference."
+                      end
+                  end
+              end
+              local status = require("luci.model.dx3300.dsl_status").collect(fs.readfile)
+              require("luci.template").render("dx3300/dsl_status",{
+                  status=status, message=message, state=fs.readfile("/tmp/dx3300-dsl.state") or "Not requested.",
+                  boot=uci:get("dx3300_ptm","settings","enabled")=="1",
+                  url=dsp.build_url("admin","network","dx3300_dsl"),
+                  wan_url=dsp.build_url("admin","network","dx3300_dsl_wan")
+              })
+          end
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/controller/dx3300_survey.lua')"
+          cat > 'r10/overlay/usr/lib/lua/luci/controller/dx3300_survey.lua' <<'R10_EOF'
+          module("luci.controller.dx3300_survey", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_survey"}, call("action_survey"), _("Extender Wi-Fi Survey"), 93)
+          end
+          function action_survey()
+              local http = require "luci.http"
+              local dsp = require "luci.dispatcher"
+              local fs = require "nixio.fs"
+              local sys = require "luci.sys"
+              local p = require "luci.model.dx3300.profile"
+              local survey = require "luci.model.dx3300.survey"
+              local uci = require("luci.model.uci").cursor()
+              local band = p.band(http.formvalue("band")) or "2g"
+              local rows, message = {}, ""
+              local action = http.formvalue("action")
+              if http.getenv("REQUEST_METHOD") == "POST" and dsp.context.authsession and dsp.context.urltoken and dsp.context.urltoken.stok then
+                  if action == "scan" then
+                      local prefix = "chroot /tmp/zyxel_root /usr/sbin/iwpriv "
+                      rows, message = survey.scan(band, {
+                          available = function(iface)
+                              return fs.access("/sys/class/net/"..iface) and fs.access("/tmp/zyxel_root/usr/sbin/iwpriv")
+                          end,
+                          trigger = function(iface)
+                              return sys.call(prefix..iface.." set SiteSurvey=1 >/dev/null 2>&1") == 0
+                          end,
+                          results = function(iface)
+                              return sys.exec(prefix..iface.." get_site_survey 2>/dev/null")
+                          end,
+                          wait = function(seconds) sys.call("sleep "..seconds) end
+                      })
+                  elseif action == "select" then
+                      local ssid = p.ssid(http.formvalue("ssid"))
+                      local bssid = p.bssid(http.formvalue("bssid"))
+                      local channel = p.channel(http.formvalue("channel"), band)
+                      if ssid and bssid and bssid ~= "" and channel and channel ~= "" then
+                          local ok = uci:set("dx3300_extender","uplink","band",band)
+                          ok = uci:set("dx3300_extender","uplink","ssid",ssid) and ok
+                          ok = uci:set("dx3300_extender","uplink","bssid",bssid) and ok
+                          ok = uci:set("dx3300_extender","uplink","channel",channel) and ok
+                          if ok and uci:commit("dx3300_extender") then
+                              message = "Profile saved. Open Extender Connect to supply the WPA2 password."
+                          else
+                              uci:revert("dx3300_extender")
+                              message = "Could not save profile."
+                          end
+                      else
+                          message = "Invalid network profile."
+                      end
+                  end
+              end
+              require("luci.template").render("dx3300/survey", {rows=rows,band=band,message=message,connect_url=dsp.build_url("admin","network","dx3300_association"),url=dsp.build_url("admin","network","dx3300_survey")})
+          end
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/model/cbi/mesh_backhaul.lua')"
+          cat > 'r10/overlay/usr/lib/lua/luci/model/cbi/mesh_backhaul.lua' <<'R10_EOF'
+          local nw = require "luci.model.network"
+          local sys = require "luci.sys"
+          local http = require "luci.http"
+          local dsp = require "luci.dispatcher"
+          
+          local dual_band_url = dsp.build_url("admin", "network", "dx3300_survey")
+          local scan_api_url = dsp.build_url("admin", "network", "mesh_scan")
+          
+          
+          local apply_msg = ""
+          if http.formvalue("cbi.apply") then
+              apply_msg = [[
+              <div id="mesh-loading" style="padding: 15px; background-color: #fff3cd; color: #856404; border: 1px solid #ffeeba; margin-bottom: 20px; font-weight: bold; border-radius: 4px;">
+                  <span id="mesh-timer">Applying Mesh Settings... Please wait 20 seconds. (20)</span>
+              </div>
+              <script type="text/javascript">
+                  var btns = document.querySelectorAll('.cbi-button-apply, .cbi-button-save');
+                  btns.forEach(function(b){ b.disabled = true; b.style.opacity = '0.5'; });
+                  var timeLeft = 20;
+                  var timer = setInterval(function() {
+                      timeLeft--;
+                      var timerEl = document.getElementById('mesh-timer');
+                      if (timerEl) { timerEl.innerText = 'Applying Mesh Settings in the background... Please wait ' + timeLeft + ' seconds.'; }
+                      if (timeLeft <= 0) {
+                          clearInterval(timer);
+                          window.location.replace(window.location.pathname + window.location.search);
+                      }
+                  }, 1000);
+              </script>
+              ]]
+          end
+          
+          
+          local scanner_js = [[
+          <script type="text/javascript">
+              function openScanner() {
+                  var modal = document.createElement('div');
+                  modal.id = 'wifi-modal';
+                  modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:9999;display:flex;justify-content:center;align-items:center;';
+                  
+                  var content = document.createElement('div');
+                  content.style.cssText = 'background:#fff;padding:20px;border-radius:8px;width:90%;max-width:700px;max-height:80%;overflow-y:auto;box-shadow: 0 4px 20px rgba(0,0,0,0.5);';
+                  content.innerHTML = '<h3 style="margin-top:0;">Scanning Airspace...</h3><p>Waking up the radio and looking for networks. This may takes time...</p>';
+                  
+                  modal.appendChild(content);
+                  document.body.appendChild(modal);
+          
+                  var xhr = new XMLHttpRequest();
+                  xhr.open('GET', ']] .. scan_api_url .. [[', true);
+                  xhr.onload = function() {
+                      if (xhr.status === 200) {
+                          try {
+                              var nets = JSON.parse(xhr.responseText);
+                              var html = '<h3 style="margin-top:0;">Select Parent Network</h3>';
+                              html += '<table class="table cbi-section-table" style="width:100%; text-align:left;">';
+                              html += '<tr><th>Signal</th><th>SSID</th><th>BSSID (MAC)</th><th>Channel</th><th>Action</th></tr>';
+                              
+                              nets.sort((a,b) => parseInt(b.signal) - parseInt(a.signal));  
+                              
+                              nets.forEach(function(net) {
+                                  if (net.ssid && net.ssid !== "Hidden") {
+                                      function escapeText(value) { return String(value == null ? "" : value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\x27/g, "&#39;"); }
+                                      html += '<tr style="border-bottom: 1px solid #ddd;">' +
+                                          '<td style="padding:8px;"><strong>' + escapeText(net.signal) + ' dBm</strong></td>' +
+                                          '<td style="padding:8px; color:#0069d9; font-weight:bold;">' + escapeText(net.ssid) + '</td>' +
+                                          '<td style="padding:8px; font-family:monospace;">' + escapeText(net.bssid) + '</td>' +
+                                          '<td style="padding:8px;">' + escapeText(net.channel) + '</td>' +
+                                          '<td style="padding:8px;"><button type="button" class="btn cbi-button cbi-button-apply" data-ssid="' + escapeText(net.ssid) + '" data-bssid="' + escapeText(net.bssid) + '" data-channel="' + escapeText(net.channel) + '" onclick="selectWifi(this.getAttribute(\'data-ssid\'), this.getAttribute(\'data-bssid\'), this.getAttribute(\'data-channel\'))">Select</button></td>' +
+                                          '</tr>';
+                                  }
+                              });
+                              html += '</table><br><div style="text-align:right;"><button class="btn cbi-button cbi-button-reset" onclick="closeScanner()">Cancel</button></div>';
+                              content.innerHTML = html;
+                          } catch(e) {
+                              content.innerHTML = '<h3>Error</h3><p>Could not parse scan results.</p><button class="btn cbi-button" onclick="closeScanner()">Close</button>';
+                          }
+                      } else {
+                          content.innerHTML = '<h3>Error</h3><p>Failed to scan airspace.</p><button class="btn cbi-button" onclick="closeScanner()">Close</button>';
+                      }
+                  };
+                  xhr.send();
+              }
+          
+              function closeScanner() {
+                  var modal = document.getElementById('wifi-modal');
+                  if (modal) modal.remove();
+              }
+          
+              function selectWifi(ssid, bssid, channel) {
+                  document.querySelector('input[name="cbid.wireless.mesh.ssid"]').value = ssid;
+                  document.querySelector('input[name="cbid.wireless.mesh.bssid"]').value = bssid;
+                  document.querySelector('input[name="cbid.wireless.mesh.channel"]').value = channel;
+                  closeScanner();
+              }
+          </script>
+          ]]
+          
+          m = Map("wireless", translate("Mesh Wi-Fi Backhaul"), 
+              translate("Legacy mesh supports 2.4 GHz only. For 2.4 or 5 GHz choose Extender Wi-Fi Survey.") .. ' <a href="' .. require("luci.util").pcdata(dual_band_url) .. '">' .. translate("Dual-band Wi-Fi Survey") .. '</a><br/><br/>' .. apply_msg .. scanner_js)
+          
+          s_status = m:section(TypedSection, "wifi-mesh", translate("Live Connection Status"))
+          s_status.anonymous = true
+          s_status.addremove = false
+          
+          ip = s_status:option(DummyValue, "_ip", translate("Interface IP"))
+          ip.value = "Not Connected"
+          local device = luci.sys.exec("ifconfig br-mesh 2>/dev/null | grep 'inet addr' | awk '{print $2}' | cut -d: -f2")
+          if device and #device > 0 then ip.value = device end
+          
+          rssi = s_status:option(DummyValue, "_rssi", translate("Signal Strength"))
+          rssi.value = "No Signal"
+          local signal = luci.sys.exec("chroot /tmp/zyxel_root /usr/sbin/iwpriv apcli0 stat | grep Rssi | awk '{print $2}'")
+          if signal and #signal > 0 and signal ~= "0" then rssi.value = signal .. " dBm" end
+          
+          s = m:section(NamedSection, "mesh", "wifi-mesh", translate("Main Wi-Fi AP"))
+          s.anonymous = true
+          
+          e = s:option(ListValue, "enabled", translate("Mesh Backhaul Status"))
+          e:value("1", translate("Enabled"))
+          e:value("0", translate("Disabled"))
+          
+          local function validate_required(self, value, section)
+              local is_enabled = self.map:formvalue("cbid.wireless." .. section .. ".enabled")
+              if is_enabled == "1" then
+                  if not value or value == "" then return nil, translate("This field is REQUIRED when Mesh is Enabled.") end
+              end
+              return value
+          end
+          
+          ssid = s:option(Value, "ssid", translate("Parent SSID"))
+          ssid.description = '<br/><button type="button" class="cbi-button cbi-button-action" onclick="openScanner()" style="padding:5px 10px; margin-top:5px;">Scan Nearby Networks</button>'
+          ssid:depends("enabled", "1")
+          ssid.validate = validate_required
+          
+          bssid = s:option(Value, "bssid", translate("Parent BSSID"))
+          bssid:depends("enabled", "1")
+          bssid.datatype = "macaddr"
+          bssid.validate = validate_required
+          
+          p = s:option(Value, "password", translate("Password"))
+          p.password = true
+          p:depends("enabled", "1")
+          p.validate = validate_required
+          
+          c = s:option(Value, "channel", translate("Target Channel"))
+          c:depends("enabled", "1")
+          c.datatype = "uinteger"
+          c.validate = validate_required
+          
+          m.on_after_commit = function(self)
+              luci.sys.call("( sleep 2 && /usr/bin/wifi-backhaul.sh >/dev/null 2>&1 & )")
+          end
+          
+          return m
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua')"
+          cat > 'r10/overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua' <<'R10_EOF'
+          local M = {}
+          local function num(v)
+              return type(v) == "string" and v:match("^%s*(%d+)%s*$") or nil
+          end
+          function M.collect(read)
+              local raw = read("/proc/tc3162/adsl_stats") or ""
+              local link = raw:lower():match("adsl%s+link%s+status:%s*(%a+)") or raw:lower():match("vdsl%s+link%s+status:%s*(%a+)") or raw:lower():match("dsl%s+link%s+status:%s*(%a+)")
+              if link == "showtime" or link == "connected" then link = "up" end
+              if link ~= "up" and link ~= "down" and link ~= "training" then link = "unknown" end
+              local modules = {}
+              for line in (read("/proc/modules") or ""):gmatch("[^\r\n]+") do
+                  local name = line:match("^(%w[%w_]*)%s")
+                  if name then modules[name] = true end
+              end
+              local rows = {}
+              for _,name in ipairs({"nas8","nas9","nas10","nas8.35","nas9.35","nas10.35"}) do
+                  local base = "/sys/class/net/" .. name .. "/"
+                  local state = read(base .. "operstate")
+                  local rx = num(read(base .. "statistics/rx_packets"))
+                  local tx = num(read(base .. "statistics/tx_packets"))
+                  if state or rx or tx then
+                      state = state and state:match("^%s*([%a]+)%s*$") or "unknown"
+                      if state ~= "up" and state ~= "down" and state ~= "unknown" and state ~= "dormant" then state = "unknown" end
+                      rows[#rows+1] = {name=name,state=state,rx=rx or "-",tx=tx or "-"}
+                  end
+              end
+              return {link=link,down=raw:match("near%-end fast channel bit rate:%s*(%d+)") or "-",up=raw:match("far%-end fast channel bit rate:%s*(%d+)") or "-",dmt=modules.tc3162_dmt and "loaded" or "not listed",ptm=modules.mt7510ptm and "loaded" or "not listed",rows=rows}
+          end
+          return M
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/model/dx3300/survey.lua')"
+          cat > 'r10/overlay/usr/lib/lua/luci/model/dx3300/survey.lua' <<'R10_EOF'
+          local p = require "luci.model.dx3300.profile"
+          local M = {}
+          -- Matrix drivers emit either "No Ch SSID BSSID ..." or "Ch SSID BSSID ...".
+          -- Use the actual header when available. A numeric-leading SSID is not a channel.
+          function M.parse(raw, band)
+              local rows, seen, indexed = {}, {}, nil
+              if not p.band(band) then return rows end
+              for line in (raw or ""):gmatch("[^\r\n]+") do
+                  local lower = line:lower()
+                  if lower:match("^%s*no%.?%s+ch") or lower:match("^%s*idx%s+ch") then
+                      indexed = true
+                  elseif lower:match("^%s*ch") and lower:find("ssid",1,true) and lower:find("bssid",1,true) then
+                      indexed = false
+                  else
+                      local prefix, mac, details = line:match("^(.-)%s+(%x%x:%x%x:%x%x:%x%x:%x%x:%x%x)%s*(.*)$")
+                      if prefix then
+                          local channel, ssid
+                          if indexed ~= false then
+                              local ch, name = prefix:match("^%s*%d+%s+(%d+)%s+(.-)%s*$")
+                              if ch and p.channel(ch,band) then channel, ssid = ch, name end
+                          end
+                          if not channel and indexed ~= true then
+                              channel, ssid = prefix:match("^%s*(%d+)%s+(.-)%s*$")
+                          end
+                          channel, ssid, mac = p.channel(channel,band), p.ssid(ssid), p.bssid(mac)
+                          if channel and channel ~= "" and ssid and mac and mac ~= "" and not seen[mac] and #rows < 128 then
+                              seen[mac] = true
+                              rows[#rows+1] = {channel=channel, ssid=ssid, bssid=mac, details=details:sub(1,120)}
+                          end
+                      end
+                  end
+              end
+              return rows
+          end
+          function M.scan(band, ops)
+              if not p.band(band) then return {}, "Invalid band." end
+              local iface = band == "5g" and "rai0" or "ra0"
+              if not ops.available(iface) then return {}, "Radio not available: "..iface end
+              if not ops.trigger(iface) then return {}, "Driver rejected scan on "..iface end
+              ops.wait(8)
+              local rows = {}
+              for attempt=1,4 do
+                  rows=M.parse(ops.results(iface),band)
+                  if #rows>0 then return rows, "Networks found on "..iface..". Select an uplink." end
+                  if attempt<4 then ops.wait(2) end
+              end
+              return rows, "No usable results on "..iface..". Check whether this radio is enabled; the driver may not support survey."
+          end
+          return M
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm')"
+          cat > 'r10/overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm' <<'R10_EOF'
+          <%+header%>
+          <% local esc = require("luci.util").pcdata %>
+          <h2><%:DSL / PTM Status%></h2>
+          <p><%:Start DSL once from wired LAN, wait for synchronization, then configure PPPoE. Enable boot startup only after a successful device test.%></p>
+          <p><%=esc(message)%></p><p><%=esc(state)%></p>
+          <form method="post" action="<%=esc(url)%>">
+          <input type="hidden" name="action" value="start" />
+          <input type="hidden" name="confirm" value="1" />
+          <input type="submit" class="cbi-button cbi-button-apply" value="<%:Start DSL / PTM%>" />
+          </form>
+          <form method="post" action="<%=esc(url)%>">
+          <input type="hidden" name="action" value="save_boot" />
+          <input type="hidden" name="confirm" value="1" />
+          <label><input type="checkbox" name="boot" value="1"<% if boot then %> checked="checked"<% end %> /> <%:Start DSL after Matrix boot%></label>
+          <input type="submit" class="cbi-button cbi-button-save" value="<%:Save boot preference%>" />
+          </form>
+          <p><a href="<%=esc(url)%>"><%:Refresh status%></a> | <a href="<%=esc(wan_url)%>"><%:DSL WAN / PPPoE%></a></p>
+          <table class="cbi-section-table">
+          <tr><th>DSL</th><td><%=status.link%></td></tr>
+          <tr><th><%:Near-end fast rate (kbps)%></th><td><%=status.down%></td></tr>
+          <tr><th><%:Far-end fast rate (kbps)%></th><td><%=status.up%></td></tr>
+          <tr><th>DMT</th><td><%=status.dmt%></td></tr>
+          <tr><th>PTM</th><td><%=status.ptm%></td></tr>
+          </table>
+          <table class="cbi-section-table">
+          <tr><th><%:Interface%></th><th><%:State%></th><th>RX</th><th>TX</th></tr>
+          <% for _,r in ipairs(status.rows) do %>
+          <tr><td><%=r.name%></td><td><%=r.state%></td><td><%=r.rx%></td><td><%=r.tx%></td></tr>
+          <% end %>
+          </table>
+          <%+footer%>
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/lib/lua/luci/view/dx3300/survey.htm')"
+          cat > 'r10/overlay/usr/lib/lua/luci/view/dx3300/survey.htm' <<'R10_EOF'
+          <%+header%>
+          <% local esc = require("luci.util").pcdata %>
+          <h2><%:Extender Wi-Fi Survey%></h2>
+          <p><%:Choose 2.4 GHz or 5 GHz. A scan can briefly affect wireless service. Select a network, then open Extender Connect.%></p>
+          <form method="post" action="<%=esc(url)%>">
+            <input type="hidden" name="action" value="scan" />
+            <select name="band">
+              <option value="2g"<% if band == "2g" then %> selected="selected"<% end %>>2.4 GHz</option>
+              <option value="5g"<% if band == "5g" then %> selected="selected"<% end %>>5 GHz</option>
+            </select>
+            <input type="submit" class="cbi-button cbi-button-action" value="<%:Scan%>" />
+          </form>
+          <p><%=esc(message)%></p>
+          <p><a class="cbi-button" href="<%=esc(connect_url)%>"><%:Extender Connect%></a></p>
+          <table class="cbi-section-table">
+          <tr><th>SSID</th><th>BSSID</th><th><%:Channel%></th><th><%:Driver details%></th><th></th></tr>
+          <% for _,r in ipairs(rows) do %>
+          <tr><td><%=esc(r.ssid)%></td><td><%=esc(r.bssid)%></td><td><%=esc(r.channel)%></td><td><%=esc(r.details)%></td><td>
+          <form method="post" action="<%=esc(url)%>">
+            <input type="hidden" name="action" value="select" />
+            <input type="hidden" name="band" value="<%=esc(band)%>" />
+            <input type="hidden" name="ssid" value="<%=esc(r.ssid)%>" />
+            <input type="hidden" name="bssid" value="<%=esc(r.bssid)%>" />
+            <input type="hidden" name="channel" value="<%=esc(r.channel)%>" />
+            <input type="submit" class="cbi-button cbi-button-apply" value="<%:Select%>" />
+          </form></td></tr>
+          <% end %>
+          </table>
+          <%+footer%>
+          R10_EOF
+          mkdir -p "$(dirname 'r10/overlay/usr/libexec/dx3300-ptm-init')"
+          cat > 'r10/overlay/usr/libexec/dx3300-ptm-init' <<'R10_EOF'
+          #!/bin/sh
+          # DX3300 R10: explicit VDSL bring-up; no flash writes and no WAN changes.
+          MODULES=/lib/modules/3.18.21
+          PROFILE=/os/userfs/profile.cfg
+          OEM=/tmp/zyxel_root
+          STATE=/tmp/dx3300-dsl.state
+          LOCK=/tmp/dx3300-dsl.lock
+          loaded() { grep -q "^$1 " /proc/modules; }
+          dsl_up() { grep -iEq '^(ADSL|VDSL|DSL)[[:space:]]+link[[:space:]]+status:[[:space:]]*(up|showtime|connected)[[:space:]]*$' /proc/tc3162/adsl_stats 2>/dev/null; }
+          choose_dmt() {
+              grep -qx 'TCSUPPORT_CPU_EN7516=y' "$1" || return 1
+              grep -qx 'TCSUPPORT_3_18_21_KERNEL=y' "$1" || return 1
+              grep -qx 'TCSUPPORT_WAN_PTM=y' "$1" || return 1
+              if grep -qx 'TCSUPPORT_DMT_MCT=y' "$1"; then
+                  printf '%s\n' tc3162_dmt_mct
+              else
+                  printf '%s\n' tc3162_dmt
+              fi
+          }
+          state() { printf '%s\n' "$*" > "$STATE.new" && mv "$STATE.new" "$STATE"; logger -t dx3300-dsl "$*"; }
+          fail() { state "$*"; return 1; }
+          load_dmt() {
+              loaded tc3162_dmt && return 0
+              local module
+              module=$(choose_dmt "$PROFILE") || return 1
+              [ -f "$MODULES/$module.ko" ] || return 1
+              insmod "$MODULES/$module.ko" && loaded tc3162_dmt
+          }
+          load_ptm() {
+              if ! loaded mt7510ptm; then
+                  [ -f "$MODULES/mt7510ptm.ko" ] && insmod "$MODULES/mt7510ptm.ko" || return 1
+              fi
+              loaded mt7510ptm && { [ -d /sys/class/net/nas8 ] || [ -d /sys/class/net/nas9 ]; }
+          }
+          run_dsl() {
+              [ "$(uname -r)" = 3.18.21 ] || { fail "Unsupported kernel; not starting DSL"; return 1; }
+              choose_dmt "$PROFILE" >/dev/null || { fail "Unsupported OEM profile; not starting DSL"; return 1; }
+              [ -x "$OEM/usr/bin/wan" ] && [ -d "$OEM/proc/tc3162" ] || { fail "OEM environment not ready"; return 1; }
+              state "Starting DMT driver"
+              load_dmt || { fail "DMT failed to load; inspect kernel log"; return 1; }
+              if ! dsl_up; then
+                  state "Starting DSL line training"
+                  chroot "$OEM" /bin/sh -c 'export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/userfs/bin; export LD_LIBRARY_PATH=/lib/public:/lib/private:/lib/gpl:/usr/lib:/lib; /usr/bin/wan adsl open' >/dev/null 2>&1 || { fail "OEM DSL open command failed"; return 1; }
+                  local n=0
+                  while ! dsl_up && [ "$n" -lt 30 ]; do
+                      sleep 4
+                      n=$((n+1))
+                  done
+              fi
+              dsl_up || { fail "No DSL synchronization reported within 120 seconds"; return 1; }
+              state "DSL synchronized; initializing PTM"
+              load_ptm || { fail "DSL synchronized but PTM interface not detected"; return 1; }
+              state "DSL synchronized; PTM interface detected. Configure ISP WAN separately."
+          }
+          case "${1:-}" in
+           start)
+              mkdir "$LOCK" 2>/dev/null || exit 0
+              trap 'rmdir "$LOCK"' EXIT
+              run_dsl
+              ;;
+          esac
+          R10_EOF
+          mkdir -p "$(dirname 'r10/tests/dsl.lua')"
+          cat > 'r10/tests/dsl.lua' <<'R10_EOF'
+          package.path=arg[1].."/usr/lib/lua/?.lua;"..package.path
+          local model=require "luci.model.dx3300.dsl_status"
+          local function check(raw, expected)
+           local d=model.collect(function(p)
+            if p=="/proc/tc3162/adsl_stats" then return raw end
+            if p=="/proc/modules" then return "tc3162_dmt 1 0 - Live\nmt7510ptm 1 0 - Live\n" end
+           end)
+           assert(d.link==expected and d.dmt=="loaded" and d.ptm=="loaded")
+          end
+          check("ADSL link status: up\n","up")
+          check("VDSL link status: SHOWTIME\n","up")
+          check("DSL link status: down\n","down")
+          check("DSL link status: training\n","training")
+          check("unknown","unknown")
+          print("PASS: DSL status handles OEM ADSL/VDSL labels and up/down/training")
+          R10_EOF
+          mkdir -p "$(dirname 'r10/tests/dsl.sh')"
+          cat > 'r10/tests/dsl.sh' <<'R10_EOF'
+          #!/bin/sh
+          set -eu
+          base="$1"
+          set --
+          . "$base/usr/libexec/dx3300-ptm-init"
+          p=$(mktemp)
+          trap 'rm -f "$p"' EXIT
+          printf '%s\n' TCSUPPORT_CPU_EN7516=y TCSUPPORT_3_18_21_KERNEL=y TCSUPPORT_WAN_PTM=y TCSUPPORT_DMT_MCT=y > "$p"
+          [ "$(choose_dmt "$p")" = tc3162_dmt_mct ]
+          sed -i '/MCT/d' "$p"
+          [ "$(choose_dmt "$p")" = tc3162_dmt ]
+          sed -i '/WAN_PTM/d' "$p"
+          if choose_dmt "$p"; then exit 1; fi
+          echo "PASS: OEM profile MCT selection and unsupported profile rejection; no modules loaded in host test"
+          R10_EOF
+          mkdir -p "$(dirname 'r10/tests/survey.lua')"
+          cat > 'r10/tests/survey.lua' <<'R10_EOF'
+          local base=assert(arg[1])
+          package.path=base.."/usr/lib/lua/?.lua;"..package.path
+          local scan=require "luci.model.dx3300.survey"
+          local plain="Ch SSID BSSID Security Signal\n36 Deco 5G 10:20:30:40:50:60 WPA2 -50\n149 7 Office 20:20:30:40:50:60 WPA2 -60\n"
+          local indexed="No Ch SSID BSSID Security Signal\n0 44 Deco 5G 10:20:30:40:50:60 WPA2 -42\n1 6 Other 20:20:30:40:50:60 WPA2 -60\n"
+          local a=scan.parse(plain,"5g")
+          assert(#a==2 and a[1].channel=="36" and a[2].ssid=="7 Office")
+          a=scan.parse(indexed,"5g")
+          assert(#a==1 and a[1].channel=="44")
+          assert(#scan.parse(indexed,"2g")==1)
+          assert(#scan.parse("No Ch SSID BSSID\n0 44 x 01:00:00:00:00:01 x","5g")==0)
+          assert(#scan.parse("No Ch SSID BSSID\n0 44 x 10:20:30:40:50:60 x\n1 44 x 10:20:30:40:50:60 x","5g")==1)
+          local calls, delay=0,0
+          local results,msg=scan.scan("5g",{
+           available=function(iface) assert(iface=="rai0");return true end,
+           trigger=function(iface) assert(iface=="rai0");return true end,
+           wait=function(s) delay=delay+s end,
+           results=function(iface) assert(iface=="rai0");calls=calls+1;return calls==3 and plain or "" end,
+          })
+          assert(#results==2 and calls==3 and delay==12)
+          results,msg=scan.scan("2g",{available=function(i) assert(i=="ra0");return false end})
+          assert(#results==0 and msg:find("ra0",1,true))
+          results,msg=scan.scan("5g",{available=function() return true end,trigger=function() return false end})
+          assert(#results==0 and msg:find("rejected",1,true))
+          print("PASS: 2.4 GHz/5 GHz indexed/plain output, numeric SSID, duplicate/BSSID checks, delayed scan, radio errors")
+          R10_EOF
+          for f in $(find r10/overlay -type f -name '*.lua'); do luac5.1 -p "$f"; done
+          sh -n r10/overlay/usr/libexec/dx3300-ptm-init
+          sh -n r10/overlay/etc/init.d/dx3300_ptm
+          for f in $(find r10/overlay -type f | sort); do
+            dest="extracted/${f#r10/overlay/}"
+            mode=0644
+            case "$f" in */etc/init.d/*|*/usr/libexec/*) mode=0755;; esac
+            sudo install -D -o root -g root -m "$mode" "$f" "$dest"
+          done
+          sudo ln -s ../init.d/dx3300_ptm extracted/etc/rc.d/S99zz_dx3300_ptm
+          lua5.1 r10/tests/survey.lua extracted
+          lua5.1 r10/tests/dsl.lua extracted
+          sh r10/tests/dsl.sh extracted
+          test -L extracted/etc/rc.d/S99zz_dx3300_ptm
+          test -x extracted/usr/libexec/dx3300-ptm-init
+          sudo grep -q "option enabled '0'" extracted/etc/config/dx3300_ptm
+          printf '%s\n' 'R10: fixed two driver survey formats, explicit 5 GHz scan and bounded poll; R9 source hashes matched the uploaded image; OEM-profile-selected DMT startup, manual DSL/PTM UI and explicit boot preference. Host tests only; no modem hardware results.' > output/r10-fixes.txt
+      - name: Rebuild LZMA rootfs
+        run: |
+          set -euxo pipefail
+          sudo matrix/tools/squashfs-tools/mksquashfs extracted output/dx3300-hybrid-rootfs.squashfs -comp lzma -b 262144 -noappend -processors 2
+          sudo matrix/tools/squashfs-tools/unsquashfs -d roundtrip output/dx3300-hybrid-rootfs.squashfs
+          sudo python3 - <<'PY'
+          import os, stat, hashlib
+          def snapshot(root):
+              entries = {}
+              links = {}
+              def walk(path, rel):
+                  s = os.lstat(path)
+                  kind = stat.S_IFMT(s.st_mode)
+                  attrs = tuple(sorted((k, os.getxattr(path, k, follow_symlinks=False)) for k in os.listxattr(path, follow_symlinks=False)))
+                  value = (kind, stat.S_IMODE(s.st_mode), s.st_uid, s.st_gid, attrs)
+                  if stat.S_ISREG(s.st_mode):
+                      with open(path, "rb") as f:
+                          value += (hashlib.file_digest(f, "sha256").hexdigest(),)
+                  elif stat.S_ISLNK(s.st_mode):
+                      value += (os.readlink(path),)
+                  elif stat.S_ISCHR(s.st_mode) or stat.S_ISBLK(s.st_mode):
+                      value += (os.major(s.st_rdev), os.minor(s.st_rdev))
+                  entries[rel] = value
+                  if not stat.S_ISDIR(s.st_mode) and s.st_nlink > 1:
+                      links.setdefault((s.st_dev, s.st_ino), []).append(rel)
+                  if stat.S_ISDIR(s.st_mode):
+                      for name in sorted(os.listdir(path)):
+                          walk(os.path.join(path, name), os.path.join(rel, name))
+              walk(root, ".")
+              return entries, sorted(tuple(sorted(v)) for v in links.values() if len(v)>1)
+          a, al = snapshot("extracted")
+          b, bl = snapshot("roundtrip")
+          differences = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+          if differences or al != bl:
+              raise SystemExit(f"Roundtrip mismatch: {differences[:30]}; hardlinks match={al == bl}")
+          print(f"PASS: {len(a)} paths verified including device numbers, permissions, ownership, xattrs, hardlinks and file hashes")
+          PY
+          python3 - <<'PY'
+          import pathlib, struct
+          p=pathlib.Path("output/dx3300-hybrid-rootfs.squashfs")
+          b=p.read_bytes()
+          assert b[:4]==b"hsqs"
+          assert struct.unpack_from("<H",b,20)[0]==2
+          assert struct.unpack_from("<I",b,12)[0]==262144
+          assert struct.unpack_from("<HH",b,28)==(4,0)
+          assert p.stat().st_size <= 22806532
+          print("PASS: SquashFS 4.0 LZMA, 256 KiB blocks, fits observed OEM rootfs size")
+          PY
+          printf '%s\n' 'STANDALONE ROOTFS ONLY. Legacy mesh boot conflict addressed; independent DHCP declarations inactive. No overlay installation. OEM kernel preserved. No authenticated firmware BIN. Live routing, firewall, reconnect and hardware checks remain required.' > output/README.txt
+          sha256sum output/*.squashfs output/*.lzma > output/sha256sums
+      - name: Verify standalone payload components
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import pathlib, hashlib, struct, json
+          p=pathlib.Path("output")
+          kernel=(p/"reference-kernel.lzma").read_bytes()
+          root=(p/"dx3300-hybrid-rootfs.squashfs").read_bytes()
+          assert hashlib.sha256(kernel).hexdigest()=="756817fac995ab51c05b424c734f9e539af92ef8ff0630ac4769086e57f1e38f"
+          assert root[:4]==b"hsqs" and struct.unpack_from("<H",root,20)[0]==2
+          assert len(kernel)+len(root)+372<=41943040
+          report={"kernel_preserved":True,"rootfs_lzma":True,"kernel_bytes":len(kernel),"rootfs_bytes":len(root),"rootfs_sha256":hashlib.sha256(root).hexdigest(),"flashable":False,"authentication_validated":False,"reason":"Supported device update signing and container generation not established; no flashable image emitted."}
+          (p/"release-readiness.json").write_text(json.dumps(report,indent=2)+"\n")
+          print("PASS: standalone kernel and rootfs verified; authenticated BIN remains blocked")
+          PY
+      - name: Record hybrid release gates
+        run: |
+          set -euxo pipefail
+          sha256sum -c output/sha256sums
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          p=Path("output")
+          checks=json.loads((p/"release-readiness.json").read_text())
+          assert checks["kernel_preserved"] and checks["rootfs_lzma"]
+          assert checks["flashable"] is False and checks["authentication_validated"] is False
+          gates={
+              "architecture":"Matrix V17 hybrid; retained OEM kernel and rebuilt LZMA rootfs",
+              "reference_commit":"d4e41e2941f1981d6950e27664103b6353b82d51",
+              "host_build_verified":True,
+              "overlay_install_required":False,
+              "hardware_radio_and_boot_verified":False,
+              "dhcp_nat_activation_verified":False,
+              "auto_reconnect_policy_host_tested":True,
+              "auto_reconnect_implemented":False,
+              "matrix_backhaul_ui_encoding_host_tested":True,
+              "dsl_nas9_initialization_verified":False,
+              "dsl_status_host_tested":True,
+              "ptm_init_policy_host_tested":True,
+              "ptm_init_enabled_by_default":False,
+              "r10_survey_and_dsl_host_tests":True,
+              "r10_manual_dsl_start_and_boot_opt_in":True,
+              "dsl_wan_selection_host_tested":True,
+              "dsl_pppoe_runtime_verified":False,
+              "led_management_host_tested":True,
+              "led_hardware_runtime_verified":False,
+              "supported_update_container_and_authentication_verified":False,
+              "release_allowed":False
+          }
+          (p/"hybrid-release-gates.json").write_text(json.dumps(gates,indent=2)+"\n")
+          print("PASS: hybrid component build validated; flashable release gated")
+          PY
+      - name: Save build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX3300-R10-ROOTFS-LZMA-NOT-FLASHABLE
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7
