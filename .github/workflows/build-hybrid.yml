@@ -733,6 +733,91 @@ jobs:
                   assert ("legacy-backhaul-request" in r.stdout)==(enabled=="1")
           print("PASS: legacy mesh boot guard tested disabled, enabled and missing configuration")
           PY
+      - name: Add bounded reconnect decision model
+        run: |
+          set -euxo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua <<'LUA'
+          -- Pure policy only. No credentials, commands, timers or device writes.
+          local M = {}
+          local delays = {5, 10, 20, 40, 80, 160, 300}
+          function M.new(band)
+              assert(band == "2g" or band == "5g")
+              return {band=band, failures=0, due=0, pending=false}
+          end
+          function M.tick(s, now, o)
+              assert(type(now) == "number" and now >= 0)
+              if o.enabled ~= true or o.exclusive ~= true or o.mesh ~= false or o.band ~= s.band then
+                  s.failures, s.due, s.pending = 0, 0, false
+                  return "hold"
+              end
+              if o.associated == true and o.lease == true then
+                  s.failures, s.due, s.pending = 0, 0, false
+                  return "healthy"
+              end
+              if o.associated ~= false and o.associated ~= true then return "hold" end
+              if o.associated == true and o.lease ~= false then return "hold" end
+              if s.pending or now < s.due then return "wait" end
+              s.pending = true
+              return o.associated == false and "request_association" or "request_dhcp"
+          end
+          function M.complete(s, now)
+              if not s.pending then return false end
+              s.pending = false
+              s.failures = math.min(s.failures + 1, #delays)
+              s.due = now + delays[s.failures]
+              return true
+          end
+          return M
+          LUA
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua
+          lua5.1 - <<'LUA'
+          local m = dofile("overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua")
+          for _, band in ipairs({"2g","5g"}) do
+              local s=m.new(band)
+              local o={enabled=false, exclusive=true, mesh=false, band=band, associated=false, lease=false}
+              assert(m.tick(s,0,o)=="hold")
+              o.enabled=true
+              o.mesh=true
+              assert(m.tick(s,0,o)=="hold")
+              o.mesh=false
+              o.exclusive=false
+              assert(m.tick(s,0,o)=="hold")
+              o.exclusive=true
+              o.band=band=="2g" and "5g" or "2g"
+              assert(m.tick(s,0,o)=="hold")
+              o.band=band
+              o.associated=nil
+              assert(m.tick(s,0,o)=="hold")
+              o.associated=false
+              assert(m.tick(s,0,o)=="request_association")
+              assert(m.tick(s,1,o)=="wait")
+              assert(m.complete(s,1) and not m.complete(s,1))
+              assert(m.tick(s,5,o)=="wait")
+              assert(m.tick(s,6,o)=="request_association")
+              assert(m.complete(s,6) and s.due==16)
+              local now=16
+              for _=1,12 do
+                  assert(m.tick(s,now,o)=="request_association")
+                  assert(m.complete(s,now))
+                  assert(s.due-now<=300)
+                  now=s.due
+              end
+              assert(s.due-now==0 and s.failures==7)
+              o.associated=true
+              assert(m.tick(s,now,o)=="request_dhcp")
+              assert(m.complete(s,now))
+              o.lease=true
+              assert(m.tick(s,now+1,o)=="healthy" and s.failures==0)
+              o.lease=false
+              assert(m.tick(s,now+2,o)=="request_dhcp")
+              o.enabled=false
+              assert(m.tick(s,now+3,o)=="hold" and not s.pending)
+          end
+          print("PASS: reconnect decision policy for both bands, ownership guards, single pending request, bounded retry and recovery reset")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/reconnect.lua extracted/usr/lib/lua/luci/model/dx3300/reconnect.lua
+          printf '%s\n' 'Pure reconnect decision policy installed; host tests only. No scheduler, persistent credentials, device actions or automatic startup enabled. Runtime verification remains required.' > output/reconnect-policy.txt
       - name: Rebuild LZMA rootfs
         run: |
           set -euxo pipefail
@@ -816,6 +901,7 @@ jobs:
               "overlay_install_required":False,
               "hardware_radio_and_boot_verified":False,
               "dhcp_nat_activation_verified":False,
+              "auto_reconnect_policy_host_tested":True,
               "auto_reconnect_implemented":False,
               "supported_update_container_and_authentication_verified":False,
               "release_allowed":False
