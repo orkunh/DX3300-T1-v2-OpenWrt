@@ -1,0 +1,73 @@
+name: GPL ABVY 3.4 - documented firmware build readiness
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/review-gpl-release-build.yml'
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Retrieve original GPL
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          curl -fsSL --retry 3 --max-time 900 -o gpl.zip 'https://github.com/orkunh/DX3300-T1-v2-OpenWrt/releases/download/gpl-abvy-3.4/V550ABVY3.4C0_GPL.zip'
+          echo '0692856aed5c570e63498d392fc8ec4bc0c36148c97f4ad325f4cc9d45467117  gpl.zip' | sha256sum -c -
+      - name: Check vendor build documentation and required source availability
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile,tarfile,pathlib,re,json
+          out=pathlib.Path("report")
+          root="dx3301_t0_default_release/"
+          docs={}
+          targets={}
+          component_dirs={}
+          source_counts={}
+          patterns={
+              "kernel":r"kernel|vmlinux",
+              "rootfs":r"rootfs|squashfs",
+              "image":r"image|firmware",
+              "compression":r"lzma|squashfs",
+              "host_tools":r"host|staging_dir"
+          }
+          with zipfile.ZipFile("gpl.zip") as z:
+              readme=z.read("V550ABVY3.4C0_GPL/README.txt").decode("utf-8","replace")
+              docs["vendor_readme"]={"bytes":len(readme.encode()),"has_build_instructions":bool(re.search(r"build|compil|make",readme,re.I))}
+              # Report only normal public compilation instructions, not keys,
+              # verification internals, signing invocations or undocumented packer commands.
+              normal=[]
+              for line in readme.splitlines():
+                  if re.search(r"sign|key|auth|password|cert|encrypt|bypass|upgrade",line,re.I):continue
+                  if re.search(r"ubuntu|debian|linux|gcc|g\+\+|make\b|apt-get|toolchain|compile|build|prerequisite|extract|tar\b|source code",line,re.I):
+                      normal.append(line.strip()[:250])
+              docs["vendor_readme"]["normal_build_notes"]=normal[:40]
+              with z.open("V550ABVY3.4C0_GPL/V550ABVY3.4C0_GPL.tar.gz") as f:
+                  with tarfile.open(fileobj=f,mode="r|gz") as t:
+                      for m in t:
+                          p=pathlib.PurePosixPath(m.name)
+                          if not m.isfile() or p.is_absolute() or ".." in p.parts or not m.name.startswith(root):continue
+                          n=m.name[len(root):]
+                          for d in ("tools/","scripts/","target/linux/en75xx/image/","target/linux/en75xx/base-files-econet/","package/base-files-prebuild/"):
+                              if n.startswith(d):
+                                  component_dirs[d]=component_dirs.get(d,0)+1
+                                  if p.suffix in (".c",".cpp",".h",".py",".sh",".mk") or p.name=="Makefile":source_counts[d]=source_counts.get(d,0)+1
+                          if n not in ("README","Makefile","target/linux/en75xx/Makefile","target/linux/en75xx/image/Makefile"):continue
+                          if m.size>256*1024:continue
+                          s=t.extractfile(m).read().decode("utf-8","replace")
+                          targets[n]={"bytes":m.size,"topic_presence":{k:bool(re.search(v,s,re.I)) for k,v in patterns.items()}}
+          report={"archive_sha256_verified":True,"documentation":docs,"build_entrypoints":targets,"component_file_counts":component_dirs,"source_like_file_counts":source_counts,"authenticated_update_toolchain_verified":False,"flashable_bin":False,"next_requirement":"A vendor-supported build and authorized update process for this specific hardware and firmware family; presence of generic image build rules alone is not sufficient.","scope":"Static GPL build readiness only; no firmware code or opaque tools executed."}
+          (out/"release-build-readiness.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Save vendor build readiness report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ABVY34-RELEASE-BUILD-READINESS
+          path: report/
+          if-no-files-found: error
+          retention-days: 14
