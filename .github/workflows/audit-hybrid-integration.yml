@@ -1,0 +1,119 @@
+name: Matrix V17 - assembled firmware integration audit
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/audit-hybrid-integration.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Retrieve verified Matrix reference filesystem
+        uses: actions/download-artifact@v4
+        with:
+          name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
+          run-id: 50130754457
+          github-token: ${{ github.token }}
+          path: reference
+      - name: Checkout pinned Matrix host tools
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Build filesystem listing utility
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev lua5.1
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+      - name: Audit actual rebuilt filesystem and preserved OEM components
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          (cd reference && sha256sum -c <(sed 's|output/||g' sha256sums))
+          sudo matrix/tools/squashfs-tools/unsquashfs -d original reference/reference-rootfs.squashfs
+          sudo matrix/tools/squashfs-tools/unsquashfs -d candidate reference/dx3300-hybrid-rootfs.squashfs
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import os,hashlib,subprocess,re,json
+          old=Path("original")
+          new=Path("candidate")
+          def snapshot(root):
+              result={}
+              for base,dirs,files in os.walk(root,followlinks=False):
+                  for name in dirs+files:
+                      p=Path(base)/name
+                      rel=p.relative_to(root).as_posix()
+                      if p.is_symlink():
+                          result[rel]=("link",os.readlink(p))
+                      elif p.is_file():
+                          result[rel]=("file",hashlib.sha256(p.read_bytes()).hexdigest())
+              return result
+          a,b=snapshot(old),snapshot(new)
+          changed=sorted(k for k in a.keys()&b.keys() if a[k]!=b[k])
+          removed=sorted(a.keys()-b.keys())
+          added=sorted(b.keys()-a.keys())
+          protected=lambda k:k.startswith(("os/","lib/modules/","etc/rc.d/")) or k in ("etc/config/firewall","etc/config/wireless","etc/config/system")
+          violations=[k for k in changed+removed+added if protected(k)]
+          assert not violations,violations
+          assert not removed,removed
+          allowed={"etc/config/network","etc/init.d/zyxel_lan","usr/lib/lua/luci/model/cbi/mesh_backhaul.lua"}
+          assert set(changed)<=allowed,changed
+          compiled=[]
+          for k in added:
+              if k.endswith(".lua"):
+                  subprocess.run(["luac5.1","-p",str(new/k)],check=True)
+                  compiled.append(k)
+              elif k.startswith(("etc/init.d/","usr/libexec/")) and (new/k).is_file() and not (new/k).is_symlink():
+                  raw=(new/k).read_bytes()
+                  if raw.startswith(b"#!/bin/sh"):
+                      subprocess.run(["sh","-n",str(new/k)],check=True)
+          def check_config(section):
+              text=(new/"etc/config/network").read_text()
+              m=re.search(r"(?m)^config interface ['\"]?"+re.escape(section)+r"['\"]?\s*$",text)
+              assert m,section
+              body=text[m.end():].split("\nconfig ",1)[0]
+              assert re.search(r"(?m)^\s*option auto ['\"]?0['\"]?\s*$",body),section
+          for section in ("mesh","dxuplink2g","dxuplink5g"):check_config(section)
+          assert "option enabled '0'" in (new/"etc/config/dx3300_ptm").read_text()
+          assert not any("dx3300_ptm" in k for k in b if k.startswith("etc/rc.d/"))
+          menu=[]
+          for k in compiled:
+              if "/controller/" not in k:continue
+              content=(new/k).read_text()
+              for route in re.findall(r'entry\(\{([^}]+)\}',content):
+                  parts=re.findall(r'"([^"]+)"',route)
+                  assert parts and parts[0]=="admin",(k,parts)
+                  menu.append("/".join(parts))
+              for model in re.findall(r'cbi\("([^"]+)"\)',content):
+                  assert (new/("usr/lib/lua/luci/model/cbi/"+model+".lua")).is_file(),model
+              for view in re.findall(r'\.render\("([^"]+)"',content):
+                  assert (new/("usr/lib/lua/luci/view/"+view+".htm")).is_file(),view
+          assert len(menu)==len(set(menu)),menu
+          runtime_requirements={
+              "pppoe_plugin":bool(list(new.glob("usr/lib/pppd/*/rp-pppoe.so"))),
+              "ptm_module":(new/"lib/modules/3.18.21/mt7510ptm.ko").is_file(),
+              "native_led_service":(new/"etc/init.d/led").is_file(),
+              "legacy_wifi_backend":(new/"usr/bin/wifi-backhaul.sh").is_file(),
+              "netifd_ppp_handler":(new/"lib/netifd/proto/ppp.sh").is_file()
+          }
+          report={"host_integration_verified":True,"protected_oem_files_unchanged":True,"changed_original_files":changed,"added_files":added,"new_lua_files_compiled":len(compiled),"menu_routes":menu,"runtime_requirements_present":runtime_requirements,"remaining_gaps":["Native Wi-Fi settings apply and extender runtime are not fully integrated or tested; existing independent uplinks inactive.","PTM startup is opt-in and nas9 PPPoE discovery is not validated.","Physical LEDs and native Apply behavior not tested.","No supported authenticated firmware update package verified; do not flash these components."],"flashable":False}
+          Path("report/integration.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          print("PASS: candidate rootfs integrity, protected OEM component hashes, inactive uplinks and menu dependency checks")
+          PY
+      - name: Save assembled firmware audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATRIX-V17-ASSEMBLED-INTEGRATION-AUDIT
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
