@@ -1,0 +1,113 @@
+name: Matrix V17 - OEM component comparison
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/compare-matrix-oem.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Retrieve verified Matrix reference filesystem
+        uses: actions/download-artifact@v4
+        with:
+          name: DX3300-HYBRID-UNSIGNED-NOT-FLASHABLE
+          run-id: 50050608035
+          github-token: ${{ github.token }}
+          path: reference
+      - name: Checkout pinned Matrix host tools
+        uses: actions/checkout@v4
+        with:
+          repository: majad00/Openwrt_Zyxel-EX3301-T0
+          ref: d4e41e2941f1981d6950e27664103b6353b82d51
+          persist-credentials: false
+          path: matrix
+      - name: Build filesystem listing utility
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential liblzma-dev zlib1g-dev libattr1-dev
+          cd matrix/tools/squashfs-tools
+          make clean
+          make -j2 LZMA_XZ_SUPPORT=1 EXTRA_CFLAGS="-fcommon -include sys/sysmacros.h"
+      - name: List reference filesystem and verify GPL archive
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          (cd reference && sha256sum -c <(sed 's|output/||g' sha256sums))
+          matrix/tools/squashfs-tools/unsquashfs -ls reference/reference-rootfs.squashfs > matrix-paths.txt
+          curl -fsSL --retry 3 --max-time 900 -o gpl.zip 'https://github.com/orkunh/DX3300-T1-v2-OpenWrt/releases/download/gpl-abvy-3.4/V550ABVY3.4C0_GPL.zip'
+          echo '0692856aed5c570e63498d392fc8ec4bc0c36148c97f4ad325f4cc9d45467117  gpl.zip' | sha256sum -c -
+      - name: Compare OEM build prerequisites and runtime components
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile, tarfile, pathlib, re, json, collections, hashlib
+          out=pathlib.Path("report")
+          source="dx3301_t0_default_release/"
+          groups={
+              "wifi_management":r"zywifid|zywlan|wlanphxcmd|mt7915|mt7916|(^|/)iwpriv$|(^|/)wireless$|(^|/)wifi$|apcli",
+              "dsl_wan":r"vdslmgr|adslphxcmd|vlanautohunt|(^|/)pppd$|pppoe|qdmamgr|(^|/)network$|(^|/)netifd$",
+              "led":r"zyinetled|ledctrl|ledmgr|(^|[/_.-])leds?([/_.-]|$)",
+              "ethernet":r"switchmgr|portbindcmd|(^|/)swconfig$"
+          }
+          compiled={k:re.compile(v,re.I) for k,v in groups.items()}
+          matrix=set()
+          for line in pathlib.Path("matrix-paths.txt").read_text(errors="replace").splitlines():
+              if line.startswith("squashfs-root/"):
+                  matrix.add(line[len("squashfs-root/"):].rstrip("/"))
+          assert len(matrix)>1000, "Unexpected Matrix filesystem listing"
+          bybase=collections.defaultdict(list)
+          for p in sorted(matrix):
+              bybase[pathlib.PurePosixPath(p).name].append(p)
+          found={k:[] for k in groups}
+          packages={k:[] for k in groups}
+          build_files={"README","Makefile","rules.mk","target/linux/en75xx/Makefile","target/linux/en75xx/image/Makefile","target/linux/en75xx/Config.in"}
+          facts={}
+          needles={"kernel_build":r"kernel","rootfs_build":r"rootfs","squashfs":r"squashfs","lzma":r"lzma","cross_toolchain":r"toolchain|cross.compile|target_cross","host_tools":r"staging_dir_host|host_build|host tools","image_target":r"image"}
+          with zipfile.ZipFile("gpl.zip") as z:
+              with z.open("V550ABVY3.4C0_GPL/V550ABVY3.4C0_GPL.tar.gz") as s:
+                  with tarfile.open(fileobj=s,mode="r|gz") as t:
+                      for m in t:
+                          p=pathlib.PurePosixPath(m.name)
+                          if p.is_absolute() or ".." in p.parts: continue
+                          n=str(p)
+                          if not n.startswith(source): continue
+                          n=n[len(source):]
+                          if m.isfile() and n in build_files and m.size<=512*1024:
+                              b=t.extractfile(m).read()
+                              text=b.decode("utf-8","replace")
+                              facts[n]={"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest(),"lines":len(text.splitlines()),"build_topics":{k:bool(re.search(pat,text,re.I)) for k,pat in needles.items()}}
+                          if not (m.isfile() or m.issym()): continue
+                          if "/root-en75xx/" in n:
+                              relative=n.split("/root-en75xx/",1)[1]
+                              if not relative.startswith(("bin/","sbin/","lib/","usr/bin/","usr/sbin/","usr/lib/","etc/init.d/","etc/config/")): continue
+                              for k,pat in compiled.items():
+                                  if pat.search(relative) and len(found[k])<1000:
+                                      found[k].append({"oem_path":relative,"size":m.size,"matrix_exact_path":relative in matrix,"matrix_same_basename_paths":bybase.get(pathlib.PurePosixPath(relative).name,[])[:15],"kind":"symlink" if m.issym() else "file"})
+                          elif n.endswith("_en75xx.ipk"):
+                              for k,pat in compiled.items():
+                                  if pat.search(p.name): packages[k].append({"path":n,"bytes":m.size})
+          assert "target/linux/en75xx/image/Makefile" in facts
+          results={}
+          for k,rows in found.items():
+              results[k]={"oem_runtime_candidates":len(rows),"same_root_path":sum(r["matrix_exact_path"] for r in rows),"basename_found_elsewhere":sum(not r["matrix_exact_path"] and bool(r["matrix_same_basename_paths"]) for r in rows),"basename_not_found":sum(not r["matrix_same_basename_paths"] for r in rows),"oem_package_candidates":len(packages[k])}
+          summary={"matrix_paths":len(matrix),"oem_build_file_review":facts,"component_comparison":results,"limits":"Static path comparison only. Matching names do not establish ABI compatibility, service activation, correct GPIO mapping or functional behavior. No OEM binaries executed or update image produced."}
+          (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          (out/"components.json").write_text(json.dumps(found,indent=2)+"\n")
+          (out/"packages.json").write_text(json.dumps(packages,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          for k,rows in found.items():
+              print(k,"Missing-name candidates:",json.dumps([r["oem_path"] for r in rows if not r["matrix_same_basename_paths"]][:40]))
+          PY
+      - name: Upload comparison reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: MATRIX-V17-OEM-COMPONENT-COMPARISON
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
