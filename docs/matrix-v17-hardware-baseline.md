@@ -25,3 +25,8 @@
 - GPL `target/linux/en75xx/base-files-econet/etc/init.d/rcS`, lines 618–620, contains consecutive DMT and PTM module initialization followed by bringing up nas8. The miniboot counterpart has the same sequence at lines 585–587.
 - The same rcS mentions nas10 in a separate branch. The scan did not locate the earlier device-specific nas9 initialization sequence. Do not assume nas8, nas9 and nas10 are interchangeable.
 - Add a read-only LuCI diagnostic for synchronization, PTM module presence and interface counters before changing active WAN settings. A detected interface or synchronized line does not demonstrate PPPoE connectivity.
+
+## Recovered December 15 manual test
+- Prior conversation records identify manual `insmod /lib/modules/3.18.21/mt7510ptm.ko` as successful: nas8/nas9 appeared and PTM RX/TX initialized.
+- A subsequent recorded attempt used nas8.35 and failed PPPoE discovery; the owner separately recalls nas9 as the successful DSL test. Do not conflate line synchronization with Internet access or treat either NAS interface as proven WAN default.
+- Stage optional, idempotent PTM initialization after DMT and DSL synchronization are present. Do not unload existing modules or automatically migrate WAN. Live validation remains required.
