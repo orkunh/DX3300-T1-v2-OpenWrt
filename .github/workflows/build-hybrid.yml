@@ -862,6 +862,97 @@ jobs:
           luac5.1 -p ui-check/mesh_backhaul.lua
           node ui-check/escape-test.js
           cp ui-check/mesh_backhaul.patch ui-check/summary.json output/
+      - name: Add read-only DSL and PTM diagnostics to LuCI
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua <<'LUA'
+          local M = {}
+          local function num(v)
+              return type(v) == "string" and v:match("^%s*(%d+)%s*$") or nil
+          end
+          function M.collect(read)
+              local raw = read("/proc/tc3162/adsl_stats") or ""
+              local link = raw:match("DSL link status:%s*(%a+)")
+              if link ~= "up" and link ~= "down" then link = "unknown" end
+              local modules = {}
+              for line in (read("/proc/modules") or ""):gmatch("[^\r\n]+") do
+                  local name = line:match("^(%w[%w_]*)%s")
+                  if name then modules[name] = true end
+              end
+              local rows = {}
+              for _,name in ipairs({"nas8","nas9","nas10","nas8.35","nas9.35","nas10.35"}) do
+                  local base = "/sys/class/net/" .. name .. "/"
+                  local state = read(base .. "operstate")
+                  local rx = num(read(base .. "statistics/rx_packets"))
+                  local tx = num(read(base .. "statistics/tx_packets"))
+                  if state or rx or tx then
+                      state = state and state:match("^%s*([%a]+)%s*$") or "unknown"
+                      if state ~= "up" and state ~= "down" and state ~= "unknown" and state ~= "dormant" then state = "unknown" end
+                      rows[#rows+1] = {name=name,state=state,rx=rx or "-",tx=tx or "-"}
+                  end
+              end
+              return {link=link,down=raw:match("near%-end fast channel bit rate:%s*(%d+)") or "-",up=raw:match("far%-end fast channel bit rate:%s*(%d+)") or "-",dmt=modules.tc3162_dmt and "loaded" or "not listed",ptm=modules.mt7510ptm and "loaded" or "not listed",rows=rows}
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua <<'LUA'
+          module("luci.controller.dx3300_dsl", package.seeall)
+          function index()
+              entry({"admin","network","dx3300_dsl"}, call("action_status"), _("DSL / PTM Status"), 97)
+          end
+          function action_status()
+              local fs = require "nixio.fs"
+              local status = require("luci.model.dx3300.dsl_status").collect(fs.readfile)
+              require("luci.template").render("dx3300/dsl_status",{status=status})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm <<'HTM'
+          <%+header%>
+          <h2><%:DSL / PTM Status%></h2>
+          <p><%:Read-only diagnostics. DSL synchronization and packet counters do not establish PPPoE or Internet connectivity.%></p>
+          <table class="cbi-section-table">
+          <tr><th>DSL</th><td><%=status.link%></td></tr>
+          <tr><th><%:Fast downstream (kbps)%></th><td><%=status.down%></td></tr>
+          <tr><th><%:Fast upstream (kbps)%></th><td><%=status.up%></td></tr>
+          <tr><th>DMT</th><td><%=status.dmt%></td></tr>
+          <tr><th>PTM</th><td><%=status.ptm%></td></tr>
+          </table>
+          <table class="cbi-section-table">
+          <tr><th><%:Interface%></th><th><%:State%></th><th>RX</th><th>TX</th></tr>
+          <% for _,r in ipairs(status.rows) do %>
+          <tr><td><%=r.name%></td><td><%=r.state%></td><td><%=r.rx%></td><td><%=r.tx%></td></tr>
+          <% end %>
+          </table>
+          <%+footer%>
+          HTM
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          lua5.1 - <<'LUA'
+          local m=dofile("overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua")
+          local data={
+            ["/proc/tc3162/adsl_stats"]="DSL link status: up\nnear-end fast channel bit rate: 79815 kbps\nfar-end fast channel bit rate: 20478 kbps\n",
+            ["/proc/modules"]="tc3162_dmt 123 0 - Live 0x0\nmt7510ptm 123 0 - Live 0x0\n",
+            ["/sys/class/net/nas9/operstate"]="up\n",
+            ["/sys/class/net/nas9/statistics/rx_packets"]="17\n",
+            ["/sys/class/net/nas9/statistics/tx_packets"]="25\n"
+          }
+          local s=m.collect(function(p) return data[p] end)
+          assert(s.link=="up" and s.down=="79815" and s.up=="20478")
+          assert(s.dmt=="loaded" and s.ptm=="loaded")
+          assert(#s.rows==1 and s.rows[1].name=="nas9" and s.rows[1].rx=="17")
+          local absent=m.collect(function() return nil end)
+          assert(absent.link=="unknown" and #absent.rows==0 and absent.ptm=="not listed")
+          data["/sys/class/net/nas9/operstate"]="<invalid>"
+          data["/sys/class/net/nas9/statistics/rx_packets"]="invalid"
+          s=m.collect(function(p) return data[p] end)
+          assert(s.rows[1].state=="unknown" and s.rows[1].rx=="-")
+          print("PASS: read-only DSL status, PTM/DMT module detection, nas9 counters, missing and invalid input")
+          LUA
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/dsl_status.lua extracted/usr/lib/lua/luci/model/dx3300/dsl_status.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/controller/dx3300_dsl.lua extracted/usr/lib/lua/luci/controller/dx3300_dsl.lua
+          sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/view/dx3300/dsl_status.htm extracted/usr/lib/lua/luci/view/dx3300/dsl_status.htm
+          printf '%s\n' 'DSL/PTM diagnostics are read-only. No module loading, WAN migration, routing changes or automatic DSL startup implemented.' > output/dsl-status.txt
       - name: Rebuild LZMA rootfs
         run: |
           set -euxo pipefail
@@ -949,6 +1040,7 @@ jobs:
               "auto_reconnect_implemented":False,
               "matrix_backhaul_ui_encoding_host_tested":True,
               "dsl_nas9_initialization_verified":False,
+              "dsl_status_host_tested":True,
               "supported_update_container_and_authentication_verified":False,
               "release_allowed":False
           }
