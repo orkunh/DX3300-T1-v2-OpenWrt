@@ -1,0 +1,81 @@
+name: GPL ABVY 3.4 - DSL PTM initialization review
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/review-gpl-ptm.yml'
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Retrieve original GPL
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          curl -fsSL --retry 3 --max-time 900 -o gpl.zip 'https://github.com/orkunh/DX3300-T1-v2-OpenWrt/releases/download/gpl-abvy-3.4/V550ABVY3.4C0_GPL.zip'
+          echo '0692856aed5c570e63498d392fc8ec4bc0c36148c97f4ad325f4cc9d45467117  gpl.zip' | sha256sum -c -
+      - name: Trace PTM and VDSL initialization in OEM sources
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile,tarfile,pathlib,re,json,collections
+          root="dx3301_t0_default_release/"
+          candidates=[]
+          hits=[]
+          patterns={
+              "ptm_module":r"\bmt7510ptm(?:\.ko)?\b",
+              "dsl_module":r"\btc3162_dmt(?:\.ko)?\b",
+              "ptm_interfaces":r"\bnas(?:8|9|10)(?:_\d+)?\b",
+              "ptm_control":r"\b(?:ptm_L2encap_init|ptm_init|ptm_start|ptm_open|ptm_netdev_open|ptm_mgr|ptmcmd)\b",
+              "dsl_control":r"\b(?:adslphxcmd|vdslmgr|adslmgr)\b",
+              "wan_mode":r"\b(?:VDSL2|PTM|ATM|WANMode|LinkType|PTMLink)\b"
+          }
+          compiled={k:re.compile(v,re.I) for k,v in patterns.items()}
+          sensitive=re.compile(r"password|passwd|secret|credential|token|private.?key|signature|signing|auth|certificate",re.I)
+          with zipfile.ZipFile("gpl.zip") as z:
+              with z.open("V550ABVY3.4C0_GPL/V550ABVY3.4C0_GPL.tar.gz") as s:
+                  with tarfile.open(fileobj=s,mode="r|gz") as t:
+                      for m in t:
+                          p=pathlib.PurePosixPath(m.name)
+                          if not m.isfile() or p.is_absolute() or ".." in p.parts or not m.name.startswith(root): continue
+                          n=m.name[len(root):]
+                          low=n.lower()
+                          if any(x in low for x in ("/lantiq/","/uboot-qca/","/brcm","/broadcom","/tests/","/test/")): continue
+                          if re.search(r"mt7510ptm|tc3162_dmt|vdslmgr|adslphxcmd|ptm(_|/|\.|mgr)|ptmwan",low):
+                              if len(candidates)<1500:candidates.append({"path":n,"bytes":m.size})
+                          if not 0<m.size<=1024*1024:continue
+                          relevant=low.startswith(("target/linux/en75xx/","package/public-zyxel/","package/platform/econet/","package/base-files/","package/base-files-prebuild/")) or "/root-en75xx/etc/init.d/" in low or "/root-en75xx/etc/" in low or ("/linux-" in low and re.search(r"ptm|dmt|dsl|wan",p.name,re.I))
+                          if not relevant:continue
+                          if not (p.suffix in (".c",".h",".sh",".mk",".patch",".in",".conf",".txt") or p.name in ("Makefile","rcS","miniboot_rcS") or "/etc/init.d/" in low):continue
+                          raw=t.extractfile(m).read()
+                          if b"\0" in raw:continue
+                          matches=[]
+                          for i,line in enumerate(raw.decode("utf-8","replace").splitlines(),1):
+                              if sensitive.search(line):continue
+                              symbols={k:sorted(set(v.group(0) for v in pat.finditer(line))) for k,pat in compiled.items()}
+                              symbols={k:v for k,v in symbols.items() if v}
+                              if symbols and any(k!="wan_mode" for k in symbols):
+                                  matches.append({"line":i,"symbols":symbols,"text":line.strip()[:220]})
+                          if matches and len(hits)<500:hits.append({"path":n,"matches":matches[:100]})
+          counts=collections.Counter(k for item in hits for row in item["matches"] for k in row["symbols"])
+          summary={"candidate_files":len(candidates),"source_files_with_references":len(hits),"symbol_counts":dict(counts),"nas9_prior_test":"owner reported; initialization command not recovered","limits":"Static source review, not device validation. Do not replace the current DSL default or execute OEM code based solely on matches."}
+          out=pathlib.Path("report")
+          (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          (out/"ptm-files.json").write_text(json.dumps(candidates,indent=2)+"\n")
+          (out/"ptm-source-references.json").write_text(json.dumps(hits,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          for item in hits:
+              selected=[r for r in item["matches"] if "ptm_module" in r["symbols"] or "ptm_interfaces" in r["symbols"] or "dsl_module" in r["symbols"]]
+              if selected:
+                  print(item["path"],json.dumps(selected[:12]))
+          PY
+      - name: Save PTM source evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ABVY34-DSL-PTM-REVIEW
+          path: report/
+          if-no-files-found: error
+          retention-days: 7
