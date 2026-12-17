@@ -1131,6 +1131,203 @@ jobs:
           sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/dx3300/dsl_wan.lua extracted/usr/lib/lua/luci/model/dx3300/dsl_wan.lua
           sudo install -D -o root -g root -m 0644 overlay/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua extracted/usr/lib/lua/luci/model/cbi/dx3300_dsl_wan.lua
           printf '%s\n' 'Explicit DSL WAN configuration UI staged. No default WAN change. Native PPPoE and VLAN creation, ISP response, OEM NAT behavior and LuCI Apply require live device validation.' > output/dsl-wan.txt
+      - name: Add hardware-discovered LED management using native system configuration
+        run: |
+          set -euo pipefail
+          mkdir -p overlay/usr/lib/lua/luci/model/dx3300 overlay/usr/lib/lua/luci/model/cbi overlay/usr/lib/lua/luci/controller overlay/usr/lib/lua/luci/view/dx3300
+          cat > overlay/usr/lib/lua/luci/model/dx3300/leds.lua <<'LUA'
+          local M = {}
+          local supported = {none=true,["default-on"]=true,timer=true,netdev=true}
+          function M.valid_name(s)
+              return type(s)=="string" and #s>0 and #s<=128 and s~="." and s~=".." and s:match("^[%w_:%-%.]+$")~=nil
+          end
+          function M.parse_triggers(text)
+              local result, active = {}, nil
+              for word in (text or ""):gmatch("%S+") do
+                  local current=word:match("^%[([%w_%-]+)%]$")
+                  local name=current or word
+                  if name:match("^[%w_%-]+$") then
+                      result[name]=true
+                      if current then active=current end
+                  end
+              end
+              return result,active
+          end
+          function M.collect(list,read)
+              local rows={}
+              for _,name in ipairs(list or {}) do
+                  if M.valid_name(name) then
+                      local base="/sys/class/leds/"..name.."/"
+                      local raw=read(base.."trigger")
+                      if raw then
+                          local triggers,active=M.parse_triggers(raw)
+                          local brightness=(read(base.."brightness") or ""):match("^%s*(%d+)%s*$")
+                          local max=(read(base.."max_brightness") or ""):match("^%s*(%d+)%s*$")
+                          rows[#rows+1]={name=name,triggers=triggers,active=active or "unknown",brightness=brightness or "-",max=max or "-"}
+                      end
+                  end
+              end
+              table.sort(rows,function(a,b) return a.name<b.name end)
+              return rows
+          end
+          function M.allowed(rows,name,trigger)
+              if not M.valid_name(name) or not supported[trigger] then return false end
+              for _,r in ipairs(rows) do
+                  if r.name==name then return r.triggers[trigger]==true end
+              end
+              return false
+          end
+          function M.names(fs,path)
+              local result={}
+              if fs.access(path) then
+                  local iter=fs.dir(path)
+                  if iter then for n in iter do
+                      if M.valid_name(n) then result[#result+1]=n end
+                  end end
+              end
+              table.sort(result)
+              return result
+          end
+          return M
+          LUA
+          cat > overlay/usr/lib/lua/luci/controller/dx3300_leds.lua <<'LUA'
+          module("luci.controller.dx3300_leds", package.seeall)
+          function index()
+              entry({"admin","system","dx3300_led_status"},call("status"),_("Hardware LED Status"),95)
+              entry({"admin","system","dx3300_led_config"},cbi("dx3300_led_config"),_("Hardware LED Configuration"),96)
+          end
+          function status()
+              local fs=require "nixio.fs"
+              local p=require "luci.model.dx3300.leds"
+              local rows=p.collect(p.names(fs,"/sys/class/leds"),fs.readfile)
+              require("luci.template").render("dx3300/led_status",{rows=rows})
+          end
+          LUA
+          cat > overlay/usr/lib/lua/luci/view/dx3300/led_status.htm <<'HTM'
+          <%+header%>
+          <h2><%:Hardware LED Status%></h2>
+          <p><%:Only kernel-exposed LED devices are listed. Physical LED labels and OEM-managed LEDs require hardware validation.%></p>
+          <% if #rows == 0 then %>
+          <p><%:No LED devices exposed through sysfs. The OEM driver may control LEDs through a separate interface.%></p>
+          <% else %>
+          <table class="cbi-section-table">
+          <tr><th><%:Device%></th><th><%:Current trigger%></th><th><%:Brightness%></th><th><%:Maximum%></th></tr>
+          <% for _,r in ipairs(rows) do %>
+          <tr><td><%=r.name%></td><td><%=r.active%></td><td><%=r.brightness%></td><td><%=r.max%></td></tr>
+          <% end %>
+          </table>
+          <% end %>
+          <%+footer%>
+          HTM
+          cat > overlay/usr/lib/lua/luci/model/cbi/dx3300_led_config.lua <<'LUA'
+          local fs=require "nixio.fs"
+          local p=require "luci.model.dx3300.leds"
+          local rows=p.collect(p.names(fs,"/sys/class/leds"),fs.readfile)
+          local m=Map("system",translate("Hardware LED Configuration"),
+              translate("Uses the native OpenWrt system LED service and detected kernel devices. Existing OEM mappings are not replaced. Apply only to LEDs you can identify on this router. OEM services may override LED state."))
+          local s=m:section(TypedSection,"led",translate("LED configuration"))
+          s.anonymous=true
+          s.addremove=#rows>0
+          local function recognized(name)
+              for _,r in ipairs(rows) do if r.name==name then return true end end
+              return false
+          end
+          function s.filter(self,section)
+              local name=m.uci:get("system",section,"sysfs")
+              local trig=m.uci:get("system",section,"trigger") or "none"
+              -- Hide unrelated or unsupported existing mappings without deleting them.
+              if name and not p.allowed(rows,name,trig) then return false end
+              return true
+          end
+          local name=s:option(Value,"name",translate("Description"))
+          name.rmempty=false
+          local device=s:option(ListValue,"sysfs",translate("Detected LED"))
+          device.rmempty=false
+          for _,r in ipairs(rows) do device:value(r.name,r.name) end
+          function device.validate(self,v)
+              if recognized(v) then return v end
+              return nil,translate("Select an existing LED device.")
+          end
+          local trigger=s:option(ListValue,"trigger",translate("Behavior"))
+          trigger.rmempty=false
+          for _,v in ipairs({"none","default-on","timer","netdev"}) do
+              for _,r in ipairs(rows) do
+                  if p.allowed(rows,r.name,v) then trigger:value(v,v); break end
+              end
+          end
+          function trigger.validate(self,v,section)
+              local d=device:formvalue(section) or device:cfgvalue(section)
+              if p.allowed(rows,d,v) then return v end
+              return nil,translate("This LED does not advertise that trigger.")
+          end
+          local enabled=s:option(Flag,"default",translate("Default on"))
+          enabled.rmempty=false
+          local on=s:option(Value,"delayon",translate("On time (ms)"))
+          on:depends("trigger","timer")
+          on.datatype="range(1,60000)"
+          on.default="500"
+          on.rmempty=false
+          local off=s:option(Value,"delayoff",translate("Off time (ms)"))
+          off:depends("trigger","timer")
+          off.datatype="range(1,60000)"
+          off.default="500"
+          off.rmempty=false
+          local net=s:option(ListValue,"dev",translate("Network device"))
+          net:depends("trigger","netdev")
+          net.rmempty=false
+          local interfaces=p.names(fs,"/sys/class/net")
+          local known={}
+          for _,n in ipairs(interfaces) do net:value(n,n); known[n]=true end
+          function net.validate(self,v)
+              if known[v] then return v end
+              return nil,translate("Select an existing network interface.")
+          end
+          local mode=s:option(ListValue,"mode",translate("Activity"))
+          mode:depends("trigger","netdev")
+          mode:value("link",translate("Link"))
+          mode:value("tx",translate("Transmit"))
+          mode:value("rx",translate("Receive"))
+          mode:value("link tx rx",translate("Link and activity"))
+          mode.rmempty=false
+          -- LuCI Save & Apply uses the existing system UCI apply mechanism.
+          return m
+          LUA
+          luac5.1 -p overlay/usr/lib/lua/luci/model/dx3300/leds.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/controller/dx3300_leds.lua
+          luac5.1 -p overlay/usr/lib/lua/luci/model/cbi/dx3300_led_config.lua
+          lua5.1 - <<'LUA'
+          local p=dofile("overlay/usr/lib/lua/luci/model/dx3300/leds.lua")
+          local data={
+            ["/sys/class/leds/dsl:green/trigger"]="none [netdev] timer",
+            ["/sys/class/leds/dsl:green/brightness"]="1\n",
+            ["/sys/class/leds/dsl:green/max_brightness"]="255\n",
+            ["/sys/class/leds/power/trigger"]="[default-on] none"
+          }
+          local rows=p.collect({"power","../bad","dsl:green","missing"},function(n) return data[n] end)
+          assert(#rows==2 and rows[1].name=="dsl:green")
+          assert(rows[1].active=="netdev" and rows[1].brightness=="1")
+          assert(p.allowed(rows,"dsl:green","netdev"))
+          assert(p.allowed(rows,"dsl:green","timer"))
+          assert(not p.allowed(rows,"power","timer"))
+          assert(not p.allowed(rows,"../bad","none"))
+          assert(not p.allowed(rows,"missing","none"))
+          assert(not p.allowed(rows,"power","unexpected"))
+          assert(#p.collect({},function() return nil end)==0)
+          assert(not p.valid_name(".") and not p.valid_name(".."))
+          print("PASS: hardware LED discovery, advertised trigger validation, missing device handling and no fixed GPIO mapping")
+          LUA
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p=Path("extracted/etc/init.d/led")
+          s=p.read_text()
+          assert "config_load system" in s and "config_foreach" in s
+          assert "sysfs" in s and "trigger" in s
+          print("PASS: Matrix native LED service consumes system UCI configuration")
+          PY
+          for f in usr/lib/lua/luci/model/dx3300/leds.lua usr/lib/lua/luci/controller/dx3300_leds.lua usr/lib/lua/luci/view/dx3300/led_status.htm usr/lib/lua/luci/model/cbi/dx3300_led_config.lua; do
+            sudo install -D -o root -g root -m 0644 "overlay/$f" "extracted/$f"
+          done
+          printf '%s\n' 'LED status and native UCI configuration staged. Existing system config, GPIO mappings and OEM LED services untouched. Actual hardware names, apply behavior and OEM ownership require device validation.' > output/led-management.txt
       - name: Rebuild LZMA rootfs
         run: |
           set -euxo pipefail
@@ -1223,6 +1420,8 @@ jobs:
               "ptm_init_enabled_by_default":False,
               "dsl_wan_selection_host_tested":True,
               "dsl_pppoe_runtime_verified":False,
+              "led_management_host_tested":True,
+              "led_hardware_runtime_verified":False,
               "supported_update_container_and_authentication_verified":False,
               "release_allowed":False
           }
